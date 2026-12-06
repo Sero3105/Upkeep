@@ -122,8 +122,8 @@ fn print_updates(ups: &[&Update]) {
         let (risk, _) = planner::assess(u);
         let kind = if u.support == Support::Supported { green("ready  ") } else { yellow("by hand") };
         println!(
-            "  {:>3}  {} {} {} {}  {} {}{}",
-            dim(format!("{}", i + 1)),
+            "  {}  {} {} {} {}  {} {}{}",
+            dim(format!("{:>3}", i + 1)),
             pad(&u.name, 28),
             pad(&u.current, 14),
             dim("→"),
@@ -468,10 +468,16 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     println!("{}", dim(format!("Up to {} updates at once (downloads start early). Ctrl-C stops after the running steps.", executor::job_limit(&ctx.config, 0))));
     let names: Vec<String> = steps.iter().map(|s| s.update.name.clone()).collect();
     let n = steps.len();
+    // Parallel steps interleave: every line carries its step's name in a fixed-width column.
+    let w = names.iter().map(|s| s.chars().count()).max().unwrap_or(0).min(22);
+    let done = std::sync::atomic::AtomicUsize::new(0);
     let events = |e: Event| match e {
-        Event::Started(i) => println!("\n{} [{}/{n}] {}", cyan("▶"), i + 1, bold(&names[i])),
-        Event::Line(i, l) => println!("    {} {}", dim(format!("{}:", names[i])), dim(&l)),
-        Event::Finished(i, o) => println!("  {} {} — {}", icon(&o), names[i], o.detail()),
+        Event::Started(i) => println!("{} {} {}", cyan("▶"), bold(pad(&names[i], w)), dim("started")),
+        Event::Line(i, l) => println!("  {} {} {}", dim(pad(&names[i], w)), dim("│"), l.trim_end()),
+        Event::Finished(i, o) => {
+            let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            println!("{} {} {} {}", icon(&o), bold(pad(&names[i], w)), o.detail(), dim(format!("[{k}/{n}]")));
+        }
     };
     let out = executor::execute(ctx, reg, steps, true, &Control::default(), &History::open(), &events);
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
