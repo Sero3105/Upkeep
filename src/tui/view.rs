@@ -16,6 +16,8 @@ const ERR: Color = Color::Indexed(203);
 const DIM: Color = Color::Indexed(244);
 const MAG: Color = Color::Indexed(176);
 const SEL: Color = Color::Indexed(237);
+/// Live-output name colors: neighbouring steps differ, so interleaved lines stay apart.
+const LANES: [Color; 6] = [ACCENT, MAG, Color::Indexed(109), Color::Indexed(180), Color::Indexed(150), Color::Indexed(217)];
 const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 fn dim(s: impl Into<String>) -> Span<'static> {
@@ -620,23 +622,39 @@ fn exec_view(f: &mut Frame, area: Rect, app: &mut App) {
     }
     f.render_widget(Paragraph::new(Line::from(g)).block(panel(if x.done { "Finished" } else { "Installing" })), top);
     let [steps, log] = if mid.width >= 110 { Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(mid) } else { Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(mid) };
+    let w = x.steps.iter().map(|s| s.update.name.chars().count()).max().unwrap_or(0).min(22);
     let items: Vec<ListItem> = x
         .steps
         .iter()
         .enumerate()
         .map(|(i, s)| {
             let o = x.outcomes[i].as_ref();
+            let running = x.running.contains(&i);
+            let name = format!(" {:<w$.w$} ", s.update.name);
             ListItem::new(Line::from(vec![
-                outcome_icon(o, x.running.contains(&i), tick),
-                Span::raw(format!(" {} ", s.update.name)),
-                dim(format!("{} → {} ", s.update.current, s.update.latest)),
-                o.map(|o| dim(o.detail())).unwrap_or_else(|| dim("")),
+                outcome_icon(o, running, tick),
+                if running { bold(name) } else { Span::raw(name) },
+                match o {
+                    Some(o) => dim(o.detail()),
+                    None => dim(format!("{} → {}", s.update.current, s.update.latest)),
+                },
             ]))
         })
         .collect();
     f.render_stateful_widget(List::new(items).highlight_style(Style::new().bg(SEL)).highlight_symbol("▌").block(panel("Steps")), steps, &mut x.state);
     let h = log.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = x.log.iter().skip(x.log.len().saturating_sub(h)).map(|l| Line::from(dim(l.clone()))).collect();
+    let lines: Vec<Line> = x
+        .log
+        .iter()
+        .skip(x.log.len().saturating_sub(h))
+        .map(|(i, l)| {
+            let name = fg(format!("{:<w$.w$} ", x.steps[*i].update.name), LANES[i % LANES.len()]);
+            match l.strip_prefix("■ ") {
+                Some(done) => Line::from(vec![name, outcome_icon(x.outcomes[*i].as_ref(), false, 0), Span::raw(" "), bold(done.to_string())]),
+                None => Line::from(vec![name, dim("│ "), Span::raw(l.clone())]),
+            }
+        })
+        .collect();
     f.render_widget(Paragraph::new(lines).block(panel("Live output")), log);
 }
 

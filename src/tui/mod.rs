@@ -90,7 +90,8 @@ pub struct Exec {
     pub steps: Vec<Step>,
     pub outcomes: Vec<Option<Outcome>>,
     pub running: HashSet<usize>,
-    pub log: VecDeque<String>,
+    /// (step index, text); a finished step's line starts with "■ ".
+    pub log: VecDeque<(usize, String)>,
     pub control: Arc<Control>,
     pub done: bool,
     pub started: Instant,
@@ -295,12 +296,11 @@ impl App {
                     match e {
                         ExecEvent::Started(i) => {
                             x.running.insert(i);
-                            x.log.push_back(format!("▶ {}", x.steps[i].update.name));
                         }
-                        ExecEvent::Line(i, l) => x.log.push_back(format!("{}: {l}", x.steps[i].update.name)),
+                        ExecEvent::Line(i, l) => x.log.push_back((i, l.trim_end().to_string())),
                         ExecEvent::Finished(i, o) => {
                             x.running.remove(&i);
-                            x.log.push_back(format!("■ {}: {}", x.steps[i].update.name, o.detail()));
+                            x.log.push_back((i, format!("■ {}", o.detail())));
                             x.outcomes[i] = Some(o);
                         }
                     }
@@ -815,7 +815,7 @@ impl App {
         let _ = terminal::enable_raw_mode();
         let _ = execute!(std::io::stdout(), terminal::EnterAlternateScreen);
         self.redraw = true;
-        let log = steps.iter().zip(&out).map(|(s, o)| format!("■ {}: {}", s.update.name, o.detail())).collect();
+        let log = out.iter().enumerate().map(|(i, o)| (i, format!("■ {}", o.detail()))).collect();
         self.exec = Some(Exec {
             outcomes: out.into_iter().map(Some).collect(),
             steps,

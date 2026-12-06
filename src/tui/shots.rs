@@ -237,24 +237,20 @@ impl App {
         outcomes[1] = Some(Outcome::Success("3.6.0".into()));
         outcomes[2] = Some(Outcome::Success("2.51.1".into()));
         let log = [
-            "▶ gh",
-            "■ gh: already at 2.82.1",
-            "▶ openssl@3",
-            "openssl@3: ==> Upgrading openssl@3 3.5.3 -> 3.6.0",
-            "openssl@3: ==> Pouring openssl@3--3.6.0.arm64_tahoe.bottle.tar.gz",
-            "■ openssl@3: now 3.6.0",
-            "▶ git",
-            "git: ==> Upgrading git 2.51.0 -> 2.51.1",
-            "■ git: now 2.51.1",
-            "▶ npm",
-            "npm: changed 14 packages in 3s",
-            "npm: 31 packages are looking for funding",
+            (0, "■ already at 2.82.1"),
+            (1, "==> Upgrading openssl@3 3.5.3 -> 3.6.0"),
+            (1, "==> Pouring openssl@3--3.6.0.arm64_tahoe.bottle.tar.gz"),
+            (1, "■ now 3.6.0"),
+            (2, "==> Upgrading git 2.51.0 -> 2.51.1"),
+            (2, "■ now 2.51.1"),
+            (3, "changed 14 packages in 3s"),
+            (3, "31 packages are looking for funding"),
         ];
         self.exec = Some(Exec {
             steps,
             outcomes,
             running: [3].into(),
-            log: log.iter().map(|s| s.to_string()).collect(),
+            log: log.iter().map(|&(i, s)| (i, s.to_string())).collect(),
             control: Arc::new(Control::default()),
             done: false,
             started: Instant::now() - Duration::from_secs(47),
