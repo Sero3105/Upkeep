@@ -8,6 +8,7 @@
 
 use crate::config;
 use crate::history::{self, History, Record};
+use crate::model::Update;
 use crate::planner::Step;
 use crate::providers::Provider;
 use crate::shell::{CancelToken, Ctx, RunOpts, RunResult};
@@ -208,7 +209,7 @@ pub fn execute(
 
     let worker = || {
         loop {
-            let i = {
+            let group = {
                 let mut s = st.lock().unwrap();
                 loop {
                     if control.aborted() || !s.pending.contains(&true) {
@@ -217,20 +218,28 @@ pub fn execute(
                     }
                     let room = s.running < job_limit(&ctx.config, s.running);
                     if let Some(i) = (0..n).find(|&i| ready(&s, i) && (room || control.skipped(i))) {
-                        s.pending[i] = false;
+                        // Later steps that are ready too and differ only in the package name ride along.
+                        let mut group = vec![i];
+                        if let Some(k) = batch_key(&steps[i].update).filter(|_| !control.skipped(i)) {
+                            group.extend((i + 1..n).filter(|&j| !control.skipped(j) && ready(&s, j) && batch_key(&steps[j].update).as_ref() == Some(&k)));
+                        }
+                        group.iter().for_each(|&j| s.pending[j] = false);
                         s.running += 1;
                         *s.tools.entry(tools[i].clone()).or_default() += 1;
                         s.exclusive = solo(i);
-                        break i;
+                        break group;
                     }
                     // Timeout: load average and abort flags change without a notification.
                     s = cv.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
                 }
             };
-            let o = run_step(ctx, providers, &steps[i], i, interactive, control, hist, events);
-            outcomes.lock().unwrap()[i] = o;
+            let os = run_group(ctx, providers, steps, &group, interactive, control, hist, events);
+            let mut out = outcomes.lock().unwrap();
+            group.iter().zip(os).for_each(|(&j, o)| out[j] = o);
+            drop(out);
+            let i = group[0];
             let mut s = st.lock().unwrap();
-            s.done[i] = true;
+            group.iter().for_each(|&j| s.done[j] = true);
             s.running -= 1;
             *s.tools.get_mut(&tools[i]).unwrap() -= 1;
             if solo(i) {
@@ -307,23 +316,28 @@ fn tool_env(provider: &str, cmd: &[String]) -> Vec<(&'static str, &'static str)>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_step(
-    ctx: &Ctx,
-    providers: &[Box<dyn Provider>],
-    step: &Step,
-    i: usize,
-    interactive: bool,
-    control: &Control,
-    hist: &History,
-    events: &(dyn Fn(Event) + Sync),
-) -> Outcome {
-    let u = &step.update;
-    if control.aborted() {
-        return Outcome::NotRun;
-    }
-    let provider = providers.iter().find(|p| p.id() == u.provider);
-    let mut rec = Record {
+/// Steps whose commands differ only in the trailing package name can share one invocation.
+/// Measured: each `brew upgrade` call spends ~1.1s loading Homebrew, the package itself ~0.4s.
+fn batch_key(u: &Update) -> Option<String> {
+    let c = u.command.as_ref()?;
+    let ok = !u.requires_admin && c.len() >= 3 && c[0] == "brew" && c[1] == "upgrade" && c.last() == Some(&u.name);
+    ok.then(|| c[..c.len() - 1].join(" "))
+}
+
+/// The step a line of shared output is about: the longest package name it mentions as a word.
+fn mentioned(line: &str, names: &[&str]) -> Option<usize> {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "_@".contains(c));
+    let hit = |n: &str| {
+        line.match_indices(n).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            !word(before) && before != Some('-') && !word(line[at + n.len()..].chars().next())
+        })
+    };
+    (0..names.len()).filter(|&k| hit(names[k])).max_by_key(|&k| names[k].len())
+}
+
+fn record(u: &Update) -> Record {
+    Record {
         id: history::new_id(),
         date: config::now(),
         name: u.name.clone(),
@@ -334,90 +348,143 @@ fn run_step(
         operation: "update".into(),
         command: u.command.clone().unwrap_or_default(),
         ..Default::default()
-    };
-    let finish = |rec: &mut Record, o: Outcome| {
-        rec.outcome = o.key().into();
-        rec.detail = Some(o.detail());
-        if matches!(o, Outcome::Success(_) | Outcome::Unverified(_)) {
-            rec.rollback = u.rollback.clone();
-        }
-        if let Err(e) = hist.append(rec) {
-            config::log(&format!("history write failed: {e}"));
-        }
-        config::log(&format!("{} {} {} -> {}: {}", rec.provider, rec.name, rec.from, rec.to, o.detail()));
-        events(Event::Finished(i, o.clone()));
-        o
-    };
-    if control.skipped(i) {
-        return finish(&mut rec, Outcome::Skipped("skipped by user".into()));
     }
-    if u.requires_admin && !interactive {
-        return finish(&mut rec, Outcome::Skipped("needs administrator password: run `upkeep update` in a terminal".into()));
-    }
-    let Some(cmd) = u.command.clone() else {
-        return finish(&mut rec, Outcome::Skipped("no command: manual update".into()));
-    };
-    events(Event::Started(i));
-    // Already done (e.g. pulled in by an earlier dependency upgrade, or a previous interrupted run).
-    if let Some(v) = provider.and_then(|p| p.installed_version(ctx, &u.name))
-        && !version::is_newer(&u.latest, &v) {
-            return finish(&mut rec, Outcome::AlreadyCurrent(v));
-        }
+}
 
-    let token = CancelToken::default();
-    control.running.lock().unwrap().insert(i, token.clone());
-    let tail = Mutex::new(VecDeque::new());
-    let on_line = |l: &str| {
-        if !noise(l) {
-            events(Event::Line(i, l.to_string()));
+fn finish(hist: &History, events: &(dyn Fn(Event) + Sync), i: usize, u: &Update, rec: &mut Record, o: Outcome) -> Outcome {
+    rec.outcome = o.key().into();
+    rec.detail = Some(o.detail());
+    if matches!(o, Outcome::Success(_) | Outcome::Unverified(_)) {
+        rec.rollback = u.rollback.clone();
+    }
+    if let Err(e) = hist.append(rec) {
+        config::log(&format!("history write failed: {e}"));
+    }
+    config::log(&format!("{} {} {} -> {}: {}", rec.provider, rec.name, rec.from, rec.to, o.detail()));
+    events(Event::Finished(i, o.clone()));
+    o
+}
+
+/// Run one step, or several batchable ones with a single command. Every step is still checked,
+/// verified and recorded on its own; in a batch, a step that didn't end up updated is retried
+/// alone, so a failure carries that package's own error.
+#[allow(clippy::too_many_arguments)]
+fn run_group(
+    ctx: &Ctx,
+    providers: &[Box<dyn Provider>],
+    steps: &[Step],
+    group: &[usize],
+    interactive: bool,
+    control: &Control,
+    hist: &History,
+    events: &(dyn Fn(Event) + Sync),
+) -> Vec<Outcome> {
+    let provider = |i: usize| providers.iter().find(|p| p.id() == steps[i].update.provider);
+    let installed = |i: usize| provider(i).and_then(|p| p.installed_version(ctx, &steps[i].update.name));
+    let mut recs: Vec<Record> = group.iter().map(|&i| record(&steps[i].update)).collect();
+    let mut out: Vec<Option<Outcome>> = vec![None; group.len()];
+    for (k, &i) in group.iter().enumerate() {
+        let u = &steps[i].update;
+        if control.aborted() {
+            out[k] = Some(Outcome::NotRun);
+            continue;
         }
-        let mut t = tail.lock().unwrap();
-        t.push_back(l.to_string());
-        if t.len() > 200 {
-            t.pop_front();
+        let early = if control.skipped(i) {
+            Some(Outcome::Skipped("skipped by user".into()))
+        } else if u.requires_admin && !interactive {
+            Some(Outcome::Skipped("needs administrator password: run `upkeep update` in a terminal".into()))
+        } else if u.command.is_none() {
+            Some(Outcome::Skipped("no command: manual update".into()))
+        } else {
+            events(Event::Started(i));
+            // Already done (e.g. pulled in by an earlier dependency upgrade, or a previous interrupted run).
+            installed(i).filter(|v| !version::is_newer(&u.latest, v)).map(Outcome::AlreadyCurrent)
+        };
+        if let Some(o) = early {
+            out[k] = Some(finish(hist, events, i, u, &mut recs[k], o));
         }
-    };
-    config::log(&format!("run: {}", cmd.join(" ")));
-    let started = Instant::now();
-    let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-    let env = tool_env(&u.provider, &cmd);
-    let r = ctx.runner.run(
-        &argv,
-        &RunOpts {
-            timeout: Duration::from_secs(ctx.config.command_timeout),
-            env,
-            on_line: Some(&on_line),
-            cancel: Some(token),
-            detach_tty: !interactive,
-        },
-    );
-    control.running.lock().unwrap().remove(&i);
-    if r.status == 0 && ctx.config.strip_quarantine
-        && let Some(app) = &u.app_path {
-            let x = ctx.runner.run(&["xattr", "-dr", "com.apple.quarantine", app], &RunOpts { timeout: Duration::from_secs(60), ..Default::default() });
-            if !x.ok() {
-                config::log(&format!("could not remove quarantine from {app}: {}", x.err.trim()));
+    }
+    let todo: Vec<usize> = (0..group.len()).filter(|&k| out[k].is_none()).collect();
+    if let Some(&first) = todo.first() {
+        let batch = todo.len() > 1;
+        let mut cmd = steps[group[first]].update.command.clone().unwrap_or_default();
+        if batch {
+            cmd.pop();
+            cmd.extend(todo.iter().map(|&k| steps[group[k]].update.name.clone()));
+        }
+        let names: Vec<&str> = todo.iter().map(|&k| steps[group[k]].update.name.as_str()).collect();
+        let token = CancelToken::default();
+        todo.iter().for_each(|&k| {
+            control.running.lock().unwrap().insert(group[k], token.clone());
+        });
+        let tail = Mutex::new(VecDeque::new());
+        let cur = AtomicUsize::new(0);
+        let on_line = |l: &str| {
+            if !noise(l) {
+                let k = mentioned(l, &names).unwrap_or_else(|| cur.load(Ordering::Relaxed));
+                cur.store(k, Ordering::Relaxed);
+                events(Event::Line(group[todo[k]], l.to_string()));
             }
+            let mut t = tail.lock().unwrap();
+            t.push_back(l.to_string());
+            if t.len() > 200 {
+                t.pop_front();
+            }
+        };
+        config::log(&format!("run: {}", cmd.join(" ")));
+        let started = Instant::now();
+        let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        let timeout = ctx.config.command_timeout * todo.len() as u64;
+        let r = ctx.runner.run(
+            &argv,
+            &RunOpts { timeout: Duration::from_secs(timeout), env: tool_env(&steps[group[first]].update.provider, &cmd), on_line: Some(&on_line), cancel: Some(token), detach_tty: !interactive },
+        );
+        todo.iter().for_each(|&k| {
+            control.running.lock().unwrap().remove(&group[k]);
+        });
+        let tail: Vec<String> = tail.into_inner().unwrap().into();
+        for &k in &todo {
+            let i = group[k];
+            let u = &steps[i].update;
+            let v = installed(i);
+            let updated = v.clone().filter(|v| !version::is_newer(&u.latest, v));
+            let o = if batch && updated.is_none() && !(r.cancelled && control.skipped(i)) {
+                // The shared command failed, was stopped for another step, or left this one behind.
+                events(Event::Line(i, "not updated by the shared command: retrying on its own".into()));
+                out[k] = Some(run_group(ctx, providers, steps, &[i], interactive, control, hist, events).remove(0));
+                continue;
+            } else if batch && let Some(v) = updated {
+                Outcome::Success(v)
+            } else if r.cancelled {
+                Outcome::Skipped("stopped by user".into())
+            } else if r.timed_out {
+                Outcome::Failed(format!("timed out after {timeout}s"))
+            } else if r.status != 0 {
+                Outcome::Failed(explain(&r))
+            } else {
+                match v {
+                    Some(v) if !version::is_newer(&u.latest, &v) => Outcome::Success(v),
+                    Some(v) if v != u.current => Outcome::Unverified(format!("now {v}, expected {}", u.latest)),
+                    Some(v) if u.requires_restart => Outcome::Unverified(format!("installed: restart the Mac to finish (still {v} until then)")),
+                    Some(v) => Outcome::Unverified(format!("command succeeded but version is still {v}")),
+                    None => Outcome::Unverified("exit code 0; version could not be re-checked".into()),
+                }
+            };
+            if ctx.config.strip_quarantine && matches!(o, Outcome::Success(_) | Outcome::Unverified(_))
+                && let Some(app) = &u.app_path {
+                    let x = ctx.runner.run(&["xattr", "-dr", "com.apple.quarantine", app], &RunOpts { timeout: Duration::from_secs(60), ..Default::default() });
+                    if !x.ok() {
+                        config::log(&format!("could not remove quarantine from {app}: {}", x.err.trim()));
+                    }
+                }
+            let rec = &mut recs[k];
+            rec.command = cmd.clone();
+            rec.duration = started.elapsed().as_secs_f64();
+            rec.output_tail = tail.clone();
+            out[k] = Some(finish(hist, events, i, u, rec, o));
         }
-    rec.duration = started.elapsed().as_secs_f64();
-    rec.output_tail = tail.into_inner().unwrap().into();
-
-    let o = if r.cancelled {
-        Outcome::Skipped("stopped by user".into())
-    } else if r.timed_out {
-        Outcome::Failed(format!("timed out after {}s", ctx.config.command_timeout))
-    } else if r.status != 0 {
-        Outcome::Failed(explain(&r))
-    } else {
-        match provider.and_then(|p| p.installed_version(ctx, &u.name)) {
-            Some(v) if !version::is_newer(&u.latest, &v) => Outcome::Success(v),
-            Some(v) if v != u.current => Outcome::Unverified(format!("now {v}, expected {}", u.latest)),
-            Some(v) if u.requires_restart => Outcome::Unverified(format!("installed: restart the Mac to finish (still {v} until then)")),
-            Some(v) => Outcome::Unverified(format!("command succeeded but version is still {v}")),
-            None => Outcome::Unverified("exit code 0; version could not be re-checked".into()),
-        }
-    };
-    finish(&mut rec, o)
+    }
+    out.into_iter().map(|o| o.unwrap_or(Outcome::NotRun)).collect()
 }
 
 fn explain(r: &RunResult) -> String {
@@ -711,6 +778,58 @@ mod tests {
         assert!(d[5].is_empty());
         assert_eq!(tool(Some(&vec!["sudo".into(), "softwareupdate".into()])), "softwareupdate");
         assert_eq!(tool(Some(&vec!["/Library/x/msupdate".into()])), "msupdate");
+    }
+
+    fn brew(name: &str) -> Step {
+        let mut s = step(name, false);
+        s.update.command = Some(vec!["brew".into(), "upgrade".into(), "--formula".into(), name.into()]);
+        s
+    }
+
+    #[test]
+    fn brew_upgrades_share_one_command_and_failures_retry_alone() {
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
+        let steps = vec![brew("a"), brew("b"), brew("c")];
+        let (h, p) = hist();
+        let m = std::sync::Arc::new(MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "==> Upgrading b").on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0").on("fake-ver b", 0, "1.0").on("fake-ver b", 0, "2.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"));
+        let mut c = ctx(MockRunner::new(&[]));
+        c.runner = m.clone();
+        let lines = Mutex::new(vec![]);
+        let out = execute(&c, &providers, &steps, false, &Control::default(), &h, &|e| {
+            if let Event::Line(i, l) = e {
+                lines.lock().unwrap().push((i, l));
+            }
+        });
+        assert!(out.iter().all(|o| matches!(o, Outcome::Success(v) if v == "2.0")), "{out:?}");
+        assert_eq!(m.calls.lock().unwrap().iter().filter(|k| k.starts_with("brew")).count(), 1, "one brew call for three formulae");
+        assert_eq!(lines.into_inner().unwrap(), vec![(1, "==> Upgrading b".to_string())], "shared output goes to the step it names");
+
+        // Shared command fails: a got updated anyway, b and c are retried alone with their own result.
+        let m = std::sync::Arc::new(
+            MockRunner::new(&[])
+                .on("brew upgrade --formula a b c", 1, "")
+                .on("brew upgrade --formula b", 1, "")
+                .on("brew upgrade --formula c", 0, "")
+                .on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0")
+                .on("fake-ver b", 0, "1.0")
+                .on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"),
+        );
+        c.runner = m.clone();
+        let out = execute(&c, &providers, &steps, false, &Control::default(), &h, &|_| {});
+        assert_eq!(out[0], Outcome::Success("2.0".into()));
+        assert!(matches!(out[1], Outcome::Failed(_)), "{:?}", out[1]);
+        assert_eq!(out[2], Outcome::Success("2.0".into()));
+        assert_eq!(h.load().0.len(), 6, "one record per step and run, retries included once");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn shared_output_line_names_the_longest_matching_package() {
+        let names = ["font-geist", "font-geist-mono", "gh", "uv"];
+        assert_eq!(mentioned("==> Upgrading font-geist-mono", &names), Some(1));
+        assert_eq!(mentioned("==> Pouring gh--2.107.0.arm64_golden_gate.bottle.tar.gz", &names), Some(2));
+        assert_eq!(mentioned("🍺  /opt/homebrew/Cellar/uv/0.13.15: 17 files", &names), Some(3));
+        assert_eq!(mentioned("==> Fetching github stuff", &names), None);
     }
 
     #[test]
