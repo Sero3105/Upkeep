@@ -291,6 +291,13 @@ fn fetch(ctx: &Ctx, step: &Step, i: usize, control: &Control, events: &(dyn Fn(E
     }
 }
 
+/// Per-file bookkeeping (a font cask moves dozens of files, cleanup lists every old path): kept in
+/// history, left out of the live view so the lines that matter stay readable.
+fn noise(l: &str) -> bool {
+    let l = l.trim_start();
+    ["==> Backing up ", "==> Removing ", "==> Moving ", "==> Purging files ", "==> Cleanup", "Removing: "].iter().any(|p| l.starts_with(p))
+}
+
 /// Keep Homebrew from refreshing its index (or printing hints) on every command.
 fn tool_env(provider: &str, cmd: &[String]) -> Vec<(&'static str, &'static str)> {
     if provider == "homebrew" || cmd.first().is_some_and(|c| c == "brew") {
@@ -361,7 +368,9 @@ fn run_step(
     control.running.lock().unwrap().insert(i, token.clone());
     let tail = Mutex::new(VecDeque::new());
     let on_line = |l: &str| {
-        events(Event::Line(i, l.to_string()));
+        if !noise(l) {
+            events(Event::Line(i, l.to_string()));
+        }
         let mut t = tail.lock().unwrap();
         t.push_back(l.to_string());
         if t.len() > 200 {
@@ -702,6 +711,14 @@ mod tests {
         assert!(d[5].is_empty());
         assert_eq!(tool(Some(&vec!["sudo".into(), "softwareupdate".into()])), "softwareupdate");
         assert_eq!(tool(Some(&vec!["/Library/x/msupdate".into()])), "msupdate");
+    }
+
+    #[test]
+    fn brew_file_shuffling_is_noise_but_progress_is_not() {
+        assert!(noise("==> Moving Font 'GeistMono-Bold.otf' to '/Users/x/Library/Fonts/GeistMono-Bold.otf'"));
+        assert!(noise("Removing: /opt/homebrew/Cellar/gh/2.106.1... (252 files, 40MB)"));
+        assert!(!noise("==> Upgrading gh"));
+        assert!(!noise("Error: gh: no bottle available"));
     }
 
     #[test]
