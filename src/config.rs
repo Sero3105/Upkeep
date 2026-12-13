@@ -21,6 +21,7 @@ pub fn path(file: &str) -> PathBuf {
 pub const CONFIG: &str = "config.json";
 pub const HISTORY: &str = "history.jsonl";
 pub const SNAPSHOT: &str = "last-scan.json";
+pub const SLOW_CACHE: &str = "slow-scan.json";
 pub const LOG: &str = "upkeep.log";
 pub const SOURCE: &str = "source-dir";
 

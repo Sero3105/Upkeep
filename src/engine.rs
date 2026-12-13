@@ -5,14 +5,41 @@ use crate::config;
 use crate::model::*;
 use crate::providers::Provider;
 use crate::shell::Ctx;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub enum ScanEvent<'a> {
     Finished(&'a ProviderStatus),
 }
 
-pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], progress: &(dyn Fn(ScanEvent) + Sync)) -> Snapshot {
+/// Provider id → (scan time, result) for providers with `cache_secs`.
+type SlowCache = HashMap<String, (u64, ScanResult)>;
+
+fn load_slow() -> SlowCache {
+    std::fs::read_to_string(config::path(config::SLOW_CACHE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn save_slow(c: &SlowCache) {
+    if let Err(e) = config::write_atomic(config::SLOW_CACHE, &serde_json::to_string(c).unwrap()) {
+        config::log(&format!("could not save scan cache: {e}"));
+    }
+}
+
+/// Drop cached results of providers Upkeep just changed something with.
+pub fn forget(ids: &[&str]) {
+    let mut c = load_slow();
+    let n = c.len();
+    c.retain(|k, _| !ids.contains(&k.as_str()));
+    if c.len() != n {
+        save_slow(&c);
+    }
+}
+
+/// `fresh`: ignore cached results of slow providers (an explicit "check again").
+pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], fresh: bool, progress: &(dyn Fn(ScanEvent) + Sync)) -> Snapshot {
+    let cache = if fresh { SlowCache::new() } else { load_slow() };
+    let now = config::now();
+    let cached = |p: &dyn Provider| cache.get(p.id()).filter(|(t, _)| now.saturating_sub(*t) < p.cache_secs()).map(|(_, r)| r.clone());
     let results: Vec<(ProviderStatus, ScanResult)> = std::thread::scope(|s| {
         let hs: Vec<_> = providers
             .iter()
@@ -24,7 +51,7 @@ pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], progress: &(dyn Fn(ScanE
                         st.available = p.available(ctx);
                         if st.available {
                             let t = Instant::now();
-                            match p.scan(ctx) {
+                            match cached(p.as_ref()).map_or_else(|| p.scan(ctx), Ok) {
                                 Ok(r) => res = r,
                                 Err(e) => st.error = Some(e),
                             }
@@ -42,6 +69,19 @@ pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], progress: &(dyn Fn(ScanE
             .collect();
         hs.into_iter().map(|h| h.join().expect("provider scan panicked")).collect()
     });
+
+    // Remember slow providers that were really scanned (not served from the cache) and succeeded.
+    let mut slow = cache.clone();
+    let mut changed = false;
+    for (p, (st, r)) in providers.iter().zip(&results) {
+        if p.cache_secs() > 0 && st.available && st.error.is_none() && cached(p.as_ref()).is_none() {
+            slow.insert(st.id.clone(), (now, r.clone()));
+            changed = true;
+        }
+    }
+    if changed {
+        save_slow(&slow);
+    }
 
     let mut snap = Snapshot { date: config::now(), ..Default::default() };
     for (st, r) in results {
@@ -102,6 +142,45 @@ pub fn load_cached() -> Option<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Slow provider: counts its real scans.
+    struct Slow(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Provider for Slow {
+        fn id(&self) -> &'static str {
+            "slow"
+        }
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+        fn category(&self) -> Category {
+            Category::Apps
+        }
+        fn available(&self, _: &Ctx) -> bool {
+            true
+        }
+        fn cache_secs(&self) -> u64 {
+            3600
+        }
+        fn scan(&self, _: &Ctx) -> Result<ScanResult, String> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ScanResult { updates: vec![Update { name: "Word".into(), provider: "slow".into(), current: "1".into(), latest: "2".into(), ..Default::default() }], ..Default::default() })
+        }
+    }
+
+    #[test]
+    fn slow_providers_are_served_from_cache_until_forced_or_changed() {
+        let c = crate::shell::mock::ctx(crate::shell::mock::MockRunner::new(&[]));
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reg: Vec<Box<dyn Provider>> = vec![Box::new(Slow(runs.clone()))];
+        let scan_n = |fresh| scan(&c, &reg, fresh, &|_| {}).updates.len();
+        let real = || runs.load(std::sync::atomic::Ordering::SeqCst);
+        forget(&["slow"]);
+        assert_eq!((scan_n(false), real()), (1, 1));
+        assert_eq!((scan_n(false), real()), (1, 1), "second scan: same result, from the cache");
+        assert_eq!((scan_n(true), real()), (1, 2), "check again: really scans");
+        forget(&["slow"]);
+        assert_eq!((scan_n(false), real()), (1, 3), "after Upkeep changed something there: really scans");
+    }
 
     #[test]
     fn merge_relabels_cask_apps_and_applies_exclusions() {

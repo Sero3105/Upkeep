@@ -23,6 +23,11 @@ impl Provider for MicrosoftAutoUpdate {
         Path::new(MSUPDATE).exists()
     }
 
+    /// `msupdate --list` takes ~11s every time; Office ships monthly.
+    fn cache_secs(&self) -> u64 {
+        3600
+    }
+
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
         let r = ctx.run(&[MSUPDATE, "--list", "--format", "plist"], 180);
         if r.timed_out {

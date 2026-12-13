@@ -31,6 +31,10 @@ pub trait Provider: Send + Sync {
     }
     /// Read-only: never changes the system (except index refresh, see Config::refresh_indexes).
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String>;
+    /// Seconds a successful scan stays valid: for slow network checks whose answer rarely changes.
+    fn cache_secs(&self) -> u64 {
+        0
+    }
     /// Installed version right now, for pre-checks and post-update verification. None = can't verify.
     fn installed_version(&self, _ctx: &Ctx, _name: &str) -> Option<String> {
         None

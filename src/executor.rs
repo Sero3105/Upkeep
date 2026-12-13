@@ -275,6 +275,8 @@ pub fn execute(
             s.spawn(worker);
         }
     });
+    // A cached scan of a provider we just changed things with would show stale updates.
+    crate::engine::forget(&steps.iter().map(|s| s.update.provider.as_str()).collect::<Vec<_>>());
     outcomes.into_inner().unwrap()
 }
 

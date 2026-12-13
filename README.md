@@ -261,14 +261,16 @@ Measured on Apple Silicon, scanning a real developer machine (126 installed item
 ## Development
 
 ```sh
-cargo test                       # 45 tests: mocked commands and temp dirs, nothing is installed
+cargo test                       # 56 tests: mocked commands and temp dirs, nothing is installed
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ./scripts/screens.sh             # regenerate the README screenshots (demo data, real renderer)
 ```
 
 Data lives in `~/.config/upkeep/` (`config.json`, `history.jsonl`, `last-scan.json`,
-`upkeep.log`). Set `UPKEEP_HOME` to move it.
+`slow-scan.json`, `upkeep.log`). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
+macOS and Microsoft AutoUpdate checks (4–11 s each) for an hour; `r` in the TUI, or installing
+one of their updates, checks them again.
 
 ## Limitations
 

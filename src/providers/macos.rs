@@ -20,6 +20,11 @@ impl Provider for SoftwareUpdate {
         ctx.has("softwareupdate")
     }
 
+    /// `softwareupdate --list` takes 4-7s and asks Apple's servers every time.
+    fn cache_secs(&self) -> u64 {
+        3600
+    }
+
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
         let mut res = ScanResult::default();
         let os = ctx.out(&["sw_vers", "-productVersion"], 10).unwrap_or_default().trim().to_string();

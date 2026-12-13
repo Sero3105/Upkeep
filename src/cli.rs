@@ -69,7 +69,7 @@ pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], quiet: bool) -> Snapshot
             eprint!("\r\x1b[2K{} {}/{} {}", cyan("◆ scanning"), *d, total, dim(&st.name));
         }
     };
-    let snap = engine::scan(ctx, providers, &progress);
+    let snap = engine::scan(ctx, providers, false, &progress);
     if tty {
         eprint!("\r\x1b[2K");
     }

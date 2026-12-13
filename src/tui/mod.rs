@@ -159,7 +159,7 @@ pub fn run(cfg: Config) -> i32 {
         return 2;
     }
     let mut app = App::new(cfg);
-    app.start_scan();
+    app.start_scan(false);
     // First launch: open on the explanation of how Upkeep works.
     app.help = app.snap.date == 0;
     let mut term = ratatui::init();
@@ -245,7 +245,7 @@ impl App {
         self.exec.as_ref().is_some_and(|e| !e.done) || self.rollback_busy
     }
 
-    fn start_scan(&mut self) {
+    fn start_scan(&mut self, fresh: bool) {
         if self.scanning || self.busy() {
             return;
         }
@@ -257,7 +257,7 @@ impl App {
                 let ScanEvent::Finished(st) = e;
                 let _ = tx.send(Msg::ScanFinished(st.clone()));
             };
-            let snap = engine::scan(&ctx, &reg, &progress);
+            let snap = engine::scan(&ctx, &reg, fresh, &progress);
             engine::save(&snap);
             let _ = tx.send(Msg::ScanDone(Box::new(snap)));
         });
@@ -448,7 +448,7 @@ impl App {
                 if self.busy() {
                     self.flash("Busy: wait for the running operation to finish.");
                 } else {
-                    self.start_scan();
+                    self.start_scan(true);
                     self.flash("Rescanning…");
                 }
             }
@@ -723,7 +723,7 @@ impl App {
                     self.plan = None;
                     self.sel.clear();
                     self.tab = Tab::Dashboard;
-                    self.start_scan();
+                    self.start_scan(false);
                 }
                 _ => self.unknown_key(k),
             }
