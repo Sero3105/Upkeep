@@ -144,7 +144,7 @@ fn guide(app: &App) -> Line<'static> {
         Tab::Smart => match &app.exec {
             Some(x) if x.done => stepper(3, "Finished. Press enter to check again."),
             Some(_) => stepper(2, "Installing now. You can skip a step or stop."),
-            None if app.plan.is_some() => stepper(1, "Nothing has changed yet. Press enter, then y, to install."),
+            None if app.plan.is_some() => stepper(1, "Nothing has changed yet. Check the list, then press enter to install."),
             None => stepper(0, "Choose updates first: press enter to go there."),
         },
         Tab::Health => plain("Problems found on this Mac and how to fix them. Upkeep only reports them."),
@@ -537,7 +537,7 @@ fn smart(f: &mut Frame, area: Rect, app: &mut App) {
             Line::from(""),
             Line::from(dim("1. Go to Updates (press enter) and mark what you want with space.")),
             Line::from(dim("2. Press enter there: Upkeep lists what it will do, in the safest order, here.")),
-            Line::from(dim("3. Read the list and confirm. Nothing is installed before that.")),
+            Line::from(dim("3. Read the list and press enter. Nothing is installed before that.")),
         ];
         f.render_widget(Paragraph::new(t).block(panel("Review")), area);
         return;
@@ -546,12 +546,17 @@ fn smart(f: &mut Frame, area: Rect, app: &mut App) {
     let [top, list, warn] = Layout::vertical([Constraint::Length(3), Constraint::Min(4), Constraint::Length(warn_h)]).areas(area);
     let exec_n = plan.executable(app.include_high).len();
     let mut summary = vec![bold(format!(" {exec_n} will be installed")).fg(OK), dim(format!(" · {} can be undone", plan.with_rollback()))];
+    let no_undo = plan.executable(app.include_high).iter().filter(|s| s.update.rollback.is_none()).count();
+    if no_undo > 0 {
+        summary.push(fg(format!(" · {no_undo} can't be undone"), WARN));
+    }
     if plan.admin() > 0 {
         summary.push(fg(format!(" · {} ask for your password", plan.admin()), WARN));
     }
     if plan.high_risk() > 0 {
         summary.push(if app.include_high { fg(format!(" · {} high-risk included", plan.high_risk()), ERR) } else { fg(format!(" · {} high-risk left out (h to include)", plan.high_risk()), WARN) });
     }
+    summary.push(bold("  → press enter to install").fg(ACCENT));
     f.render_widget(Paragraph::new(Line::from(summary)).block(panel("What will happen")), top);
     let mut last = None;
     let rows: Vec<Row> = plan
@@ -678,7 +683,7 @@ fn help(f: &mut Frame, area: Rect) {
         head("How Upkeep works"),
         row("1 Choose", "Updates tab: press space on what you want (a marks all), then enter."),
         row("2 Review", "See exactly what will be installed, in what order. Nothing has changed yet."),
-        row("3 Install", "Enter, then y. If a password is needed, you type it in the terminal."),
+        row("3 Install", "Enter on Review. If a password is needed, you type it in the terminal."),
         Line::from(""),
         head("What the words mean"),
         row("ready", "Upkeep can install it for you."),
@@ -701,29 +706,6 @@ fn help(f: &mut Frame, area: Rect) {
 fn modal(f: &mut Frame, area: Rect, app: &App) {
     let Some(m) = &app.modal else { return };
     let (title, mut body): (&str, Vec<Line>) = match m {
-        Modal::Execute => {
-            let plan = app.plan.as_ref().unwrap();
-            let steps = plan.executable(app.include_high);
-            let mut b = vec![Line::from(bold(format!("Run {} update(s) now?", steps.len())))];
-            b.extend(steps.iter().take(8).map(|s| Line::from(vec![Span::raw("  "), risk_span(s.risk), Span::raw(format!(" {} {} → {}", s.update.name, s.update.current, s.update.latest))])));
-            if steps.len() > 8 {
-                b.push(Line::from(dim(format!("  … and {} more", steps.len() - 8))));
-            }
-            let no_rb = steps.iter().filter(|s| s.update.rollback.is_none()).count();
-            if no_rb > 0 {
-                b.push(Line::from(fg(format!("{no_rb} of them cannot be undone afterwards."), WARN)));
-            }
-            if steps.iter().any(|s| s.update.requires_admin) {
-                b.push(Line::from(fg("Some need your password: this screen will pause so you can type it.", WARN)));
-            }
-            ("Confirm", b)
-        }
-        Modal::IncludeHigh => {
-            let plan = app.plan.as_ref().unwrap();
-            let mut b = vec![Line::from(fg("Also install these high-risk updates?", ERR))];
-            b.extend(plan.steps.iter().filter(|s| s.risk == Risk::High).map(|s| Line::from(vec![bold(format!("  {} ", s.update.name)), dim(s.reasons.join("; "))])));
-            ("High risk", b)
-        }
         Modal::Abort => ("Stop", vec![Line::from("Stop after the current update? The remaining ones will not be installed.")]),
         Modal::Exclude(id) => ("Exclude", vec![Line::from(format!("Never offer updates for `{id}`?")), Line::from(dim("You can change your mind in Settings."))]),
         Modal::Rollback(r) => (

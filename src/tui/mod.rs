@@ -72,8 +72,6 @@ impl Sort {
 }
 
 pub enum Modal {
-    Execute,
-    IncludeHigh,
     Abort,
     Exclude(String),
     Rollback(Box<Record>),
@@ -502,11 +500,6 @@ impl App {
             return;
         }
         match m {
-            Modal::Execute => self.start_exec(),
-            Modal::IncludeHigh => {
-                self.include_high = true;
-                self.flash("High-risk updates will be installed too.");
-            }
             Modal::Abort => {
                 if let Some(x) = &self.exec {
                     x.control.abort();
@@ -750,19 +743,19 @@ impl App {
         }
         match k.code {
             KeyCode::Char('h') => {
-                if self.include_high {
-                    self.include_high = false;
-                } else if plan.high_risk() > 0 {
-                    self.modal = Some(Modal::IncludeHigh);
-                } else {
+                if plan.high_risk() == 0 {
                     self.flash("There are no high-risk updates in this list.");
+                } else {
+                    self.include_high = !self.include_high;
+                    self.flash(if self.include_high { "High-risk updates will be installed too. Press h to leave them out." } else { "High-risk updates left out." });
                 }
             }
+            // This screen is the confirmation: it lists exactly what runs, so enter installs.
             KeyCode::Enter | KeyCode::Char('y') => {
                 if plan.executable(self.include_high).is_empty() {
                     self.flash("Nothing to install: only high-risk updates are left. Press h to include them.");
                 } else {
-                    self.modal = Some(Modal::Execute);
+                    self.start_exec();
                 }
             }
             KeyCode::Esc => {
@@ -936,10 +929,7 @@ mod tests {
         app.sel.insert("homebrew:gh".into());
         app.make_plan();
         assert!(app.plan.as_ref().is_some_and(|p| p.steps.len() == 1));
-        app.modal = Some(Modal::Execute);
-        let s = render(&mut app, 120, 36);
-        assert!(s.contains("Run 1 update(s) now?"));
-        app.modal = None;
+        assert!(render(&mut app, 120, 36).contains("press enter to install"));
         app.help = true;
         assert!(render(&mut app, 120, 36).contains("How Upkeep works"));
         app.help = false;
@@ -983,9 +973,9 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert!(app.tab == Tab::Smart && said(&app, "Nothing was marked"));
         // A modal refuses anything but y/n out loud, and never confirms on enter.
-        app.modal = Some(Modal::Execute);
+        app.modal = Some(Modal::Abort);
         press(&mut app, KeyCode::Enter);
-        assert!(app.modal.is_some() && app.exec.is_none() && said(&app, "y for yes"));
+        assert!(app.modal.is_some() && said(&app, "y for yes"));
         app.modal = None;
         // While typing a search, the text is on screen.
         app.tab = Tab::Updates;

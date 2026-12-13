@@ -43,6 +43,11 @@ fn pad(s: &str, w: usize) -> String {
     if n > w { s.chars().take(w.saturating_sub(1)).collect::<String>() + "…" } else { format!("{s}{}", " ".repeat(w - n)) }
 }
 
+/// Column width that fits every value, capped so one long version can't push the rest off screen.
+fn width<'a>(vals: impl Iterator<Item = &'a str>, cap: usize) -> usize {
+    vals.map(|v| v.chars().count()).max().unwrap_or(0).min(cap)
+}
+
 fn risk_label(r: Risk) -> String {
     match r {
         Risk::Low => green("LOW "),
@@ -112,6 +117,8 @@ fn print_updates(ups: &[&Update]) {
         println!("{}", green("✓ Everything is up to date."));
         return;
     }
+    let wn = width(ups.iter().map(|u| u.name.as_str()), 32);
+    let wv = width(ups.iter().flat_map(|u| [u.current.as_str(), u.latest.as_str()]), 20);
     let mut last = None;
     let mut last_hint = None;
     for (i, u) in ups.iter().enumerate() {
@@ -122,19 +129,19 @@ fn print_updates(ups: &[&Update]) {
         let (risk, _) = planner::assess(u);
         let kind = if u.support == Support::Supported { green("ready  ") } else { yellow("by hand") };
         println!(
-            "  {}  {} {} {} {}  {} {}{}",
+            "  {}  {}  {} {} {}  {} {}{}",
             dim(format!("{:>3}", i + 1)),
-            pad(&u.name, 28),
-            pad(&u.current, 14),
+            pad(&u.name, wn),
+            pad(&u.current, wv),
             dim("→"),
-            pad(&u.latest, 14),
+            pad(&u.latest, wv),
             kind,
             risk_label(risk),
             dim(format!("  {}{}", u.source, u.download_size.as_ref().map(|s| format!(" · {s}")).unwrap_or_default()))
         );
         // Same advice for a run of packages (e.g. PEP 668 pip): print it once.
         if u.support == Support::Manual && u.hint.is_some() && u.hint != last_hint {
-            println!("       {}", dim(format!("↳ {}", u.hint.as_deref().unwrap_or(""))));
+            println!("       {}", yellow(format!("↳ {}", u.hint.as_deref().unwrap_or(""))));
         }
         last_hint = u.hint.clone();
     }
@@ -304,7 +311,7 @@ fn print_plan(plan: &Plan) {
         return;
     }
     println!(
-        "\n{}  {} steps · {} stages · {} high risk · {} need admin · {} with rollback",
+        "\n{}  {} steps · {} stages · {} high risk · {} need a password · {} can be undone",
         bold("Update Plan"),
         plan.steps.len(),
         plan.stages(),
@@ -312,31 +319,40 @@ fn print_plan(plan: &Plan) {
         plan.admin(),
         plan.with_rollback()
     );
-    let mut cur = None;
+    let wn = width(plan.steps.iter().map(|s| s.update.name.as_str()), 32);
+    let wv = width(plan.steps.iter().flat_map(|s| [s.update.current.as_str(), s.update.latest.as_str()]), 20);
+    let (mut stage, mut tool) = (None, None);
     for (i, s) in plan.steps.iter().enumerate() {
-        if cur != Some((s.stage, s.update.provider.clone())) {
-            println!("\n  {} {}", cyan(format!("Stage {} ·", s.stage + 1)), bold(&s.update.provider));
-            cur = Some((s.stage, s.update.provider.clone()));
-        }
         let u = &s.update;
+        if stage != Some(s.stage) {
+            println!("\n  {}", cyan(bold(format!("Stage {} of {}", s.stage + 1, plan.stages()))));
+            stage = Some(s.stage);
+            tool = None;
+        }
+        if tool.as_ref() != Some(&u.provider) {
+            println!("  {}", dim(format!("  {}", u.provider)));
+            tool = Some(u.provider.clone());
+        }
         println!(
-            "  {:>3}. {} {} {} → {} {}{}",
-            i + 1,
+            "  {}  {} {}  {} {} {}  {}{}",
+            dim(format!("{:>3}", i + 1)),
             risk_label(s.risk),
-            pad(&u.name, 26),
-            pad(&u.current, 12),
-            pad(&u.latest, 12),
-            if u.rollback.is_some() { dim("↺ rollback") } else { dim("✗ no rollback") },
-            if u.requires_admin { red(" ⚠ admin") } else { String::new() }
+            pad(&u.name, wn),
+            pad(&u.current, wv),
+            dim("→"),
+            pad(&u.latest, wv),
+            if u.rollback.is_some() { green("↺ undo   ") } else { dim("✗ no undo") },
+            if u.requires_admin { red("  ⚠ password") } else { String::new() }
         );
-        let mut why = s.reasons.join("; ");
-        if let Some(by) = &s.linked_by {
-            why = format!("dependency of {by}; {why}");
+        // Low risk "patch/minor update" is already obvious from the versions: say why only when it matters.
+        let mut why: Vec<String> = s.linked_by.iter().map(|by| format!("needed by {by}")).collect();
+        if s.risk != Risk::Low {
+            why.extend(s.reasons.iter().cloned());
         }
-        if !u.notes.is_empty() {
-            why = format!("{why}; {}", u.notes.join("; "));
+        why.extend(u.notes.iter().cloned());
+        if !why.is_empty() {
+            println!("            {}", if s.risk == Risk::Low { dim(why.join("; ")) } else { yellow(format!("↳ {}", why.join("; "))) });
         }
-        println!("        {}", dim(why));
     }
     if !plan.manual.is_empty() {
         println!("\n  {}", yellow("Manual (Upkeep will not run these)"));
@@ -372,8 +388,12 @@ fn prompt(q: &str) -> String {
     s.trim().to_string()
 }
 
+fn is_yes(a: &str) -> bool {
+    matches!(a.to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sì")
+}
+
 fn confirm(q: &str) -> bool {
-    matches!(prompt(q).to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sì")
+    is_yes(&prompt(q))
 }
 
 /// "1,3-5" / "all" -> indexes (0-based). Unknown tokens are an error, not ignored.
@@ -433,24 +453,22 @@ pub fn update(cfg: Config, args: &Args) -> i32 {
     if plan.steps.is_empty() {
         return 0;
     }
-    let mut include_high = false;
-    if plan.high_risk() > 0 {
-        println!("\n{} {} high-risk step(s):", red("⚠"), plan.high_risk());
-        for s in plan.steps.iter().filter(|s| s.risk == Risk::High) {
-            println!("   • {} — {}", bold(&s.update.name), s.reasons.join("; "));
-        }
-        include_high = prompt("Type `yes` to install them too (anything else leaves them out): ") == "yes";
-        if !include_high {
-            println!("{}", dim("High-risk updates left out."));
-        }
+    // One question: high-risk steps are opted into by answering `all` instead of `y`.
+    let (n, high) = (plan.executable(false).len(), plan.high_risk());
+    let q = if high == 0 {
+        format!("\nInstall {n} update(s) now? [y/N] ")
+    } else {
+        format!("\nInstall {n} update(s) now? {} high-risk left out: answer `all` to include. [y/all/N] ", red(high.to_string()))
+    };
+    let a = prompt(&q);
+    let include_high = a.eq_ignore_ascii_case("all");
+    if !include_high && !is_yes(&a) {
+        println!("Cancelled: nothing changed.");
+        return 0;
     }
     let steps = plan.executable(include_high);
     if steps.is_empty() {
-        println!("Nothing left to run.");
-        return 0;
-    }
-    if !confirm(&format!("\nRun {} update(s) now? [y/N] ", steps.len())) {
-        println!("Cancelled: nothing changed.");
+        println!("Nothing left to run: only high-risk updates were chosen. Answer `all` to install them.");
         return 0;
     }
     let out = run_in_terminal(&ctx, &reg, &steps);
@@ -469,20 +487,25 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     let names: Vec<String> = steps.iter().map(|s| s.update.name.clone()).collect();
     let n = steps.len();
     // Parallel steps interleave: every line carries its step's name in a fixed-width column.
-    let w = names.iter().map(|s| s.chars().count()).max().unwrap_or(0).min(22);
+    // Name column, then one marker column (▶ │ ✓ ✗), then text: every kind of line starts its text at the same column.
+    let w = width(names.iter().map(String::as_str), 22);
+    let lane = |i: usize| paint(LANES[i % LANES.len()], pad(&names[i], w));
     let done = std::sync::atomic::AtomicUsize::new(0);
     let events = |e: Event| match e {
-        Event::Started(i) => println!("{} {} {}", cyan("▶"), bold(pad(&names[i], w)), dim("started")),
-        Event::Line(i, l) => println!("  {} {} {}", dim(pad(&names[i], w)), dim("│"), l.trim_end()),
+        Event::Started(i) => println!("  {} {} {}", lane(i), cyan("▶"), dim("started")),
+        Event::Line(i, l) => println!("  {} {} {}", lane(i), dim("│"), dim(l.trim_end())),
         Event::Finished(i, o) => {
             let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            println!("{} {} {} {}", icon(&o), bold(pad(&names[i], w)), o.detail(), dim(format!("[{k}/{n}]")));
+            println!("  {} {} {}  {}", lane(i), icon(&o), bold(o.detail()), dim(format!("{k}/{n} done")));
         }
     };
     let out = executor::execute(ctx, reg, steps, true, &Control::default(), &History::open(), &events);
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     out
 }
+
+/// Per-step name colors in interleaved output (no red/green: those mean failed/succeeded).
+const LANES: [&str; 6] = ["36", "35", "34", "33", "96", "95"];
 
 fn icon(o: &Outcome) -> String {
     match o {

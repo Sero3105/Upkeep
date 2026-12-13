@@ -47,7 +47,7 @@ admin/restart flags and whether Upkeep can run it or you must do it by hand.
 
 **Review**<br>
 Pulls in required dependencies, orders steps (dependencies first, package managers
-after the runtimes they run on), rates risk with reasons and asks again for high-risk steps.
+after the runtimes they run on), rates risk with reasons and leaves high-risk steps out unless you opt in.
 
 </td>
 </tr>
@@ -229,8 +229,9 @@ pub trait Provider: Send + Sync {
 
 ## Safety
 
-- **No update without explicit confirmation.** There is no `--yes`; high-risk steps
-  need a second, specific confirmation.
+- **No update without explicit confirmation.** There is no `--yes`. You confirm once, on the
+  plan that lists exactly what runs; high-risk steps stay out unless you opt in there
+  (`h` in the TUI, answer `all` in `upkeep update`).
 - **`sudo` only with your password, after your confirmation.** Steps that need it run in
   the normal terminal where you type the password as usual (the TUI pauses and resumes).
   Everything else runs without a controlling terminal, so nothing can prompt behind your back.
