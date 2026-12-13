@@ -41,17 +41,21 @@ impl Provider for Homebrew {
                 res.warnings.push(format!("brew update failed, results may be stale: {}", r.err.lines().last().unwrap_or("")));
             }
         }
-        let info = brew(ctx, &["info", "--json=v2", "--installed"], 180);
+        // Three read-only queries, ~0.5s each mostly loading Homebrew: run them side by side.
+        let (info, outdated, auto) = std::thread::scope(|s| {
+            let info = s.spawn(|| brew(ctx, &["info", "--json=v2", "--installed"], 180));
+            let outdated = s.spawn(|| brew(ctx, &["outdated", "--json=v2"], 180));
+            // Dependencies nothing needs any more (dry run).
+            let auto = brew(ctx, &["autoremove", "--dry-run"], 60);
+            (info.join().unwrap(), outdated.join().unwrap(), auto)
+        });
         if !info.ok() {
             return Err(format!("brew info failed: {}", info.err.trim()));
         }
         let info: Value = serde_json::from_str(&info.out).map_err(|e| format!("brew info: bad JSON: {e}"))?;
-        let outdated = brew(ctx, &["outdated", "--json=v2"], 180);
         let outdated: Value = serde_json::from_str(&outdated.out).map_err(|e| format!("brew outdated: bad JSON: {e}"))?;
         parse(&info, &outdated, &mut res);
 
-        // Dependencies nothing needs any more (read-only dry run).
-        let auto = brew(ctx, &["autoremove", "--dry-run"], 60);
         let unused: Vec<&str> = auto.out.lines().filter(|l| !l.starts_with("==>") && !l.trim().is_empty()).map(str::trim).collect();
         if auto.ok() && !unused.is_empty() {
             res.issues.push(
