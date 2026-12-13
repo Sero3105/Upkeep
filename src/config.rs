@@ -4,6 +4,10 @@ use std::path::PathBuf;
 
 /// All state lives in one directory; `UPKEEP_HOME` overrides it (tests, portable setups).
 pub fn root() -> PathBuf {
+    // Tests never touch the real data directory (they used to append fake runs to the user's log).
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("upkeep-test-{}", std::process::id()));
+    }
     match std::env::var("UPKEEP_HOME") {
         Ok(p) if !p.is_empty() => PathBuf::from(p),
         _ => PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/upkeep"),
@@ -95,7 +99,8 @@ pub fn write_atomic(file: &str, data: &str) -> Result<(), String> {
 pub fn log(msg: &str) {
     let _ = std::fs::create_dir_all(root());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path(LOG)) {
-        let _ = writeln!(f, "{} {msg}", fmt_time(now()));
+        // One write per line: parallel steps log at once and must not interleave mid-line.
+        let _ = f.write_all(format!("{} {msg}\n", fmt_time(now())).as_bytes());
     }
 }
 
