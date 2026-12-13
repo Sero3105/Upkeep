@@ -75,13 +75,14 @@ pub fn merge(snap: &mut Snapshot, cfg: &config::Config) {
     snap.updates.retain(|u| {
         u.provider != "apps" || !(u.cask.as_ref().is_some_and(|c| brew_casks.contains(c)) || (u.cask.is_none() && cask_apps.contains(&u.name) && !brew_casks.is_empty()))
     });
-    // A source offering an *older* version (e.g. a reverted formula) is not an update: never run it.
-    for u in snap.updates.iter_mut().filter(|u| crate::version::is_newer(&u.current, &u.latest)) {
-        u.support = Support::Manual;
-        u.command = None;
-        u.notes.push("downgrade offered by the source".into());
-        u.hint = Some(format!("Installed {} is newer than what {} ships now ({}): usually a reverted package. Nothing to do.", u.current, u.source, u.latest));
-    }
+    // A source offering an *older* version (e.g. a reverted formula) is not an update: don't list it.
+    snap.updates.retain(|u| {
+        let down = crate::version::is_newer(&u.current, &u.latest);
+        if down {
+            config::log(&format!("ignored downgrade offered by {}: {} {} → {}", u.source, u.name, u.current, u.latest));
+        }
+        !down
+    });
     let before = snap.updates.len();
     snap.updates.retain(|u| !cfg.is_excluded(&u.id(), &u.name));
     snap.excluded = before - snap.updates.len();
@@ -116,10 +117,9 @@ mod tests {
         merge(&mut snap, &cfg);
         assert_eq!(snap.installed[1].source, "Homebrew cask");
         assert_eq!(snap.unverifiable(), 0);
-        assert_eq!(snap.updates.len(), 3, "chrome deduped, slack kept, openssl kept as manual");
+        assert_eq!(snap.updates.len(), 2, "chrome deduped, slack kept, openssl downgrade dropped");
         assert_eq!(snap.updates[0].name, "google-chrome");
-        let ossl = snap.updates.iter().find(|u| u.name == "openssl@3").unwrap();
-        assert!(ossl.support == Support::Manual && ossl.command.is_none(), "downgrades are never executable");
+        assert!(!snap.updates.iter().any(|u| u.name == "openssl@3"), "a downgrade is not an update");
         assert_eq!(snap.excluded, 1);
     }
 }
