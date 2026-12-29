@@ -172,7 +172,13 @@ impl Runner for SystemRunner {
         let mut stops = o.stop.iter().peekable();
         let mut stopped_at: Option<Instant> = None;
         let mut exited_at: Option<Instant> = None;
-        let signal = |sig| unsafe { libc::kill(if o.detach_tty { -pid } else { pid }, sig) };
+        let signal = |sig| {
+            // With the terminal it shares our process group: reach its children one by one.
+            let targets = if o.detach_tty { vec![-pid] } else { family(pid) };
+            for p in targets {
+                unsafe { libc::kill(p, sig) };
+            }
+        };
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok((stream, line)) => {
@@ -217,6 +223,18 @@ impl Runner for SystemRunner {
         }
         RunResult { status, out, err, timed_out, cancelled }
     }
+}
+
+/// A process and all its descendants.
+fn family(pid: i32) -> Vec<i32> {
+    let mut all = vec![pid];
+    let mut next = 0;
+    while let Some(p) = all.get(next) {
+        let out = Command::new("pgrep").args(["-P", &p.to_string()]).output().map(|o| o.stdout).unwrap_or_default();
+        all.extend(String::from_utf8_lossy(&out).lines().filter_map(|l| l.parse::<i32>().ok()));
+        next += 1;
+    }
+    all
 }
 
 fn pump(mut r: impl Read + Send + 'static, stream: u8, tx: mpsc::Sender<(u8, String)>) -> std::thread::JoinHandle<()> {
@@ -373,6 +391,18 @@ mod tests {
         let slow = r.run(&["sleep", "5"], &RunOpts { timeout: Duration::from_millis(300), ..Default::default() });
         assert!(slow.timed_out && !slow.ok());
         assert_eq!(r.run(&["definitely-not-a-cmd-xyz"], &RunOpts::default()).status, 127);
+    }
+
+    #[test]
+    fn stopping_a_command_that_has_the_terminal_reaches_its_children() {
+        let r = SystemRunner::new().run(&["sh", "-c", "(sleep 30; :) & echo $!; wait"], &RunOpts { timeout: Duration::from_millis(500), detach_tty: false, ..Default::default() });
+        assert!(r.timed_out);
+        let child: i32 = r.out.trim().parse().unwrap();
+        let t = Instant::now();
+        while unsafe { libc::kill(child, 0) } == 0 {
+            assert!(t.elapsed() < Duration::from_secs(5), "child {child} is still running");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

@@ -175,8 +175,8 @@ flowchart LR
    updated through the cask, not reported twice.
 3. **Plan.**
    - Outdated dependencies are added and marked *needed by X*.
-   - Package managers are grouped into stages: `npm`, `pip` and `gem` run after `homebrew`,
-     because it may replace the runtime they use.
+   - Package managers are grouped into stages: `npm`, `pip` and `gem` run after the Homebrew
+     formulae, because these may replace the runtime they use. They don't wait for apps.
    - Inside one manager: self-update first, then dependencies before dependents.
    - Each step starts as soon as what it depends on is done: it never waits for an
      unrelated step listed above it. Up to N run at once, where N comes from your CPU
@@ -196,6 +196,13 @@ flowchart LR
 5. **Run.** Before each step Upkeep skips it if the target version is already installed.
    Output is streamed live, with a timeout per step. After each step it re-reads the
    installed version and saves a history record, including the rollback command when one exists.
+   - Stopping (`x`, `q` or Ctrl-C) lets the running steps finish. Packages in the same
+     `brew upgrade` finish together: they can be skipped only before it starts.
+   - A step stopped with `s` gets SIGINT, which Homebrew handles safely, and is killed only
+     if it is still there after 70 s.
+   - Only one Upkeep installs at a time. If it crashes, the next launch reads the installed
+     versions again and tells you what finished.
+   - Nothing starts when the known downloads plus 1 GB don't fit on the disk.
 
 ### Architecture
 
@@ -264,14 +271,14 @@ Measured on Apple Silicon, scanning a real developer machine (126 installed item
 ## Development
 
 ```sh
-cargo test                       # 56 tests: mocked commands and temp dirs, nothing is installed
+cargo test                       # mocked commands and temp dirs, nothing is installed
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 ./scripts/screens.sh             # regenerate the README screenshots (demo data, real renderer)
 ```
 
 Data lives in `~/.config/upkeep/` (`config.json`, `history.jsonl`, `last-scan.json`,
-`slow-scan.json`, `upkeep.log`). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
+`slow-scan.json`, `upkeep.log`, and `run.lock`, `apps.lock` and `run.json` for the run in progress). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
 macOS and Microsoft AutoUpdate checks (4–11 s each) for an hour; `r` in the TUI, or installing
 one of their updates, checks them again.
 

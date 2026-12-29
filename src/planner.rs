@@ -13,11 +13,10 @@ pub enum Risk {
     High,
 }
 
-/// Whether to mark it before the user chose anything: it installs unattended and is unlikely to break
-/// something. Asking for a password or a restart is a cost, not a risk, but nobody should run into it unasked.
+/// Whether to mark it before the user chose anything: a routine update that installs unattended. Asking for a password or a restart is a cost, not a risk, but nobody should run into it unasked.
 #[allow(dead_code)] // the UI in progress uses it
 pub fn default_selected(u: &Update) -> bool {
-    u.support == Support::Supported && !u.requires_admin && !u.requires_restart && assess(u).0 != Risk::High
+    u.support == Support::Supported && !u.requires_admin && !u.requires_restart && assess(u).0 == Risk::Low
 }
 
 /// Risk level and the reasons behind it.
@@ -259,7 +258,7 @@ mod tests {
         py.is_runtime = true;
         assert_eq!(assess(&py).0, Risk::High);
         let mut admin = up("homebrew", "zoom", "6.0", "6.0.1");
-        assert!(default_selected(&admin) && !default_selected(&py));
+        assert!(default_selected(&admin) && !default_selected(&py) && !default_selected(&up("npm", "npm", "11.0", "12.0")));
         admin.requires_admin = true;
         assert_eq!(assess(&admin).0, Risk::Low, "a password is a cost, not a risk");
         assert!(!default_selected(&admin), "but never marked for the user");

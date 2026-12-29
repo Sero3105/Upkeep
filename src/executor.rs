@@ -179,6 +179,14 @@ fn lock(file: &str, wait: Duration) -> Result<std::fs::File, String> {
     }
 }
 
+/// Taken by `__app-install` and `__app-restore` while they work.
+pub fn app_lock() -> Option<std::fs::File> {
+    std::fs::create_dir_all(config::root()).ok()?;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(config::path(config::APPS_LOCK)).ok()?;
+    f.lock_shared().ok()?;
+    Some(f)
+}
+
 /// Long enough for another Upkeep that is only starting up (`recover` holds the lock for a moment).
 const LOCK_WAIT: Duration = Duration::from_secs(2);
 
@@ -197,6 +205,7 @@ pub fn begin(steps: &[Step]) -> Result<Run, String> {
         return Err(why);
     }
     let f = lock(config::LOCK, LOCK_WAIT)?;
+    drop(lock(config::APPS_LOCK, LOCK_WAIT)?); // an app install left by a crashed Upkeep is still at work
     write_journal(config::JOURNAL, steps)?;
     Ok(Run(f))
 }
@@ -210,9 +219,12 @@ fn write_journal(file: &str, steps: &[Step]) -> Result<(), String> {
 
 /// At launch: put right what a crash during a run left behind. Returns what to tell the user.
 pub fn recover(ctx: &Ctx, providers: &[Box<dyn Provider>]) -> Option<String> {
-    let _lock = lock(config::LOCK, Duration::ZERO).ok()?; // taken: that run is alive, not crashed
-    // App bundles left half replaced are put right here, while the lock is held and before versions are read.
-    read_journal(ctx, providers, config::JOURNAL)
+    // Taken: that run, or an app install it left behind, is still at work. The next launch looks again.
+    let _lock = lock(config::LOCK, Duration::ZERO).ok()?;
+    let _apps = lock(config::APPS_LOCK, Duration::ZERO).ok()?;
+    let mut msgs = crate::appinstall::recover(&ctx.app_dirs, false); // first: it can change what is installed
+    msgs.extend(read_journal(ctx, providers, config::JOURNAL));
+    (!msgs.is_empty()).then(|| msgs.join("\n"))
 }
 
 fn read_journal(ctx: &Ctx, providers: &[Box<dyn Provider>], file: &str) -> Option<String> {
@@ -307,7 +319,8 @@ fn dependencies(providers: &[Box<dyn Provider>], steps: &[Step]) -> Vec<Vec<usiz
                     if t.provider == u.provider {
                         t.is_self_update || u.dependencies.contains(&t.name)
                     } else {
-                        pre.contains(t.provider.as_str())
+                        // npm, pip… need Homebrew's runtimes and libraries, never its apps.
+                        pre.contains(t.provider.as_str()) && t.source != "Homebrew cask"
                     }
                 })
                 .collect()
@@ -507,10 +520,10 @@ fn noise(l: &str, quiet: &mut bool, brew: bool) -> bool {
     *quiet || l.starts_with("Removing: ")
 }
 
-/// Keep Homebrew from refreshing its index (or printing hints) on every command.
+/// Keep Homebrew from refreshing its index, printing hints or asking: the user already confirmed here.
 fn tool_env(provider: &str, cmd: &[String]) -> Vec<(&'static str, &'static str)> {
     if provider == "homebrew" || cmd.first().is_some_and(|c| c == "brew") {
-        vec![("HOMEBREW_NO_AUTO_UPDATE", "1"), ("HOMEBREW_NO_ENV_HINTS", "1")]
+        vec![("HOMEBREW_NO_AUTO_UPDATE", "1"), ("HOMEBREW_NO_ENV_HINTS", "1"), ("HOMEBREW_NO_ASK", "1")]
     } else {
         vec![]
     }
@@ -657,7 +670,11 @@ fn run_group(
         events(Event::Phase(owner.clone(), Phase::Installing));
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        let timeout = ctx.config.command_timeout * todo.len() as u64;
+        // A shared command gets more time, not the sum: 15 formulae would have 7.5 hours to hang.
+        // An app install ends by itself when its download stalls; a slow one may take hours.
+        let app = cmd.get(1).is_some_and(|c| c == "__app-install");
+        let one = if app { ctx.config.command_timeout.max(6 * 3600) } else { ctx.config.command_timeout };
+        let timeout = (one * todo.len() as u64).min(one.max(2 * 3600));
         let run = |detach_tty: bool| {
             let env = tool_env(&steps[group[first]].update.provider, &cmd);
             if !detach_tty {
@@ -704,7 +721,7 @@ fn run_group(
             } else {
                 match v {
                     Some(v) if reached(u, &v) => Outcome::Success(v),
-                    Some(v) if v != u.current => Outcome::Unverified(format!("now {v}, expected {}", u.latest)),
+                    Some(v) if version::compare(&v, &u.current).is_ne() => Outcome::Unverified(format!("now {v}, expected {}", u.latest)),
                     Some(v) if u.requires_restart => Outcome::Unverified(format!("installed: restart the Mac to finish (still {v} until then)")),
                     Some(v) => Outcome::Unverified(format!("command succeeded but version is still {v}")),
                     None => Outcome::Unverified("exit code 0; version could not be re-checked".into()),
@@ -759,6 +776,7 @@ fn explain(r: &RunResult) -> String {
 pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, interactive: bool, hist: &History, on_line: &(dyn Fn(&str) + Sync)) -> Result<Record, String> {
     let cmd = rec.rollback.clone().ok_or("this operation has no supported rollback")?;
     let _lock = lock(config::LOCK, LOCK_WAIT)?;
+    drop(lock(config::APPS_LOCK, LOCK_WAIT)?);
     let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
     config::log(&format!("rollback: {}", cmd.join(" ")));
     let started = Instant::now();
@@ -887,7 +905,16 @@ mod tests {
         let first = lock("test.lock", Duration::ZERO).unwrap();
         assert!(lock("test.lock", Duration::from_millis(60)).unwrap_err().contains("Another Upkeep"));
         drop(first);
-        assert!(lock("test.lock", Duration::ZERO).is_ok());
+        // Waits: a process another test is starting holds a copy of every open file until its exec.
+        assert!(lock("test.lock", LOCK_WAIT).is_ok());
+    }
+
+    #[test]
+    fn app_installs_share_a_lock_that_keeps_the_next_run_out() {
+        let (a, b) = (app_lock().unwrap(), app_lock().unwrap());
+        assert!(lock(config::APPS_LOCK, Duration::ZERO).is_err());
+        drop((a, b));
+        assert!(lock(config::APPS_LOCK, LOCK_WAIT).is_ok());
     }
 
     #[test]
@@ -1064,6 +1091,9 @@ mod tests {
         assert_eq!(d[3], vec![0, 1, 2], "npm runs after homebrew");
         assert_eq!(d[4], vec![0, 1, 2, 3], "packages wait for the manager's self-update");
         assert!(d[5].is_empty());
+        let mut chrome = mk("homebrew", "google-chrome");
+        chrome.update.source = "Homebrew cask".into();
+        assert_eq!(dependencies(&reg, &[chrome, mk("homebrew", "node"), mk("npm", "typescript")])[2], [1], "npm waits for formulae, not for apps");
         assert_eq!(tool(Some(&vec!["sudo".into(), "softwareupdate".into()])), "softwareupdate");
         assert_eq!(tool(Some(&vec!["/Library/x/msupdate".into()])), "msupdate");
     }
@@ -1272,6 +1302,37 @@ lz4 1.11.1 -> 1.12.0";
         assert!(matches!(marker("::bytes 5 10", &g), Some(Event::Bytes(3, 5, Some(10)))));
         assert!(matches!(marker("::bytes 5", &g), Some(Event::Bytes(3, 5, None))));
         assert!(marker("Downloading https://x", &g).is_none() && marker("::bytes x", &g).is_none());
+    }
+
+    #[test]
+    fn a_shared_command_has_a_time_limit_and_never_asks() {
+        struct Spy(Mutex<Vec<(u64, bool)>>);
+        impl crate::shell::Runner for Spy {
+            fn run(&self, argv: &[&str], o: &RunOpts) -> RunResult {
+                if argv[0] == "brew" {
+                    self.0.lock().unwrap().push((o.timeout.as_secs(), o.env.contains(&("HOMEBREW_NO_ASK", "1"))));
+                    return RunResult { cancelled: true, ..Default::default() };
+                }
+                RunResult { out: "1.0".into(), ..Default::default() }
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let limit = |n: usize, one: u64| {
+            let spy = Arc::new(Spy(Mutex::default()));
+            let mut c = ctx(MockRunner::new(&[]));
+            c.runner = spy.clone();
+            c.config.command_timeout = one;
+            let steps: Vec<Step> = (0..n).map(|i| brew(&format!("p{i}"))).collect();
+            let (h, p) = hist();
+            execute(&c, &[Box::new(Fake)], &steps, false, &Control::default(), &h, &|_| {});
+            let _ = std::fs::remove_file(p);
+            let (secs, no_ask) = spy.0.lock().unwrap()[0];
+            assert!(no_ask);
+            secs
+        };
+        assert_eq!((limit(2, 1800), limit(15, 1800), limit(15, 9000)), (3600, 7200, 9000));
     }
 
     #[test]

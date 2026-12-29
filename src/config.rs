@@ -24,6 +24,8 @@ pub const SNAPSHOT: &str = "last-scan.json";
 pub const SLOW_CACHE: &str = "slow-scan.json";
 /// Locked while something is being installed or undone.
 pub const LOCK: &str = "run.lock";
+/// Shared by app installs while they work: one can outlive an Upkeep that crashed.
+pub const APPS_LOCK: &str = "apps.lock";
 /// Updates of the run in progress: left behind only by a crash.
 pub const JOURNAL: &str = "run.json";
 pub const LOG: &str = "upkeep.log";

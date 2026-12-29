@@ -115,6 +115,7 @@ fn main() {
     // Internal steps run by the executor (not part of the public CLI).
     let raw: Vec<String> = std::env::args().collect();
     if let Some(cmd) = raw.get(1).filter(|c| c.starts_with("__")) {
+        let _working = executor::app_lock();
         let r = match (cmd.as_str(), raw.get(2), raw.get(3)) {
             ("__app-install", Some(app), Some(src)) => appinstall::install(app, src, raw.get(4).is_some_and(|f| f == "--check")),
             ("__app-restore", Some(backup), Some(app)) => appinstall::restore(backup, app),
