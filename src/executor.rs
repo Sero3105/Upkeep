@@ -66,6 +66,7 @@ pub enum Phase {
     Verifying,
 }
 
+#[allow(dead_code)] // the UI in progress reads every field
 pub enum Event {
     /// These steps entered a phase. A step may go back to Waiting: downloaded ahead of its turn, or
     /// to be retried alone. Once Finished, a late Phase of a step means nothing.
@@ -75,20 +76,27 @@ pub enum Event {
     /// Homebrew seems to be on this step of a shared command now. A hint read from its wording, for
     /// display only: never use it to decide what a line belongs to or how a step went.
     Current(usize),
-    /// Final result, from the version read again.
-    Finished(usize, Outcome),
+    /// Bytes downloaded so far and in total, when the command knows them.
+    Bytes(usize, u64, Option<u64>),
+    /// Final result and its history record (id for `history --show`, command, output, duration).
+    /// Steps that never ran (`Outcome::NotRun`) have none.
+    Finished(usize, Outcome, Box<Record>),
 }
 
-/// `__app-install` prints this and a phase name ("downloading", …) when it moves on: the line becomes a Phase event.
-pub const PHASE_MARK: &str = "::phase ";
-
-fn marked_phase(line: &str) -> Option<Phase> {
-    match line.strip_prefix(PHASE_MARK)?.trim() {
-        "downloading" => Some(Phase::Downloading),
-        "installing" => Some(Phase::Installing),
-        "verifying" => Some(Phase::Verifying),
-        _ => None,
+/// Lines `__app-install` prints for Upkeep, not for the user: `::phase downloading|installing|verifying`
+/// and `::bytes DONE [TOTAL]`. They become events and are not kept as output.
+fn marker(line: &str, owner: &Group) -> Option<Event> {
+    if let Some(p) = line.strip_prefix("::phase ") {
+        let p = match p.trim() {
+            "downloading" => Phase::Downloading,
+            "installing" => Phase::Installing,
+            "verifying" => Phase::Verifying,
+            _ => return None,
+        };
+        return Some(Event::Phase(owner.clone(), p));
     }
+    let mut n = line.strip_prefix("::bytes ")?.split_whitespace().map(|n| n.parse().ok());
+    Some(Event::Bytes(*owner.first()?, n.next()??, n.next().flatten()))
 }
 
 /// Who a line belongs to: the step's name, or "homebrew ×12" for a shared command.
@@ -466,7 +474,7 @@ fn finish(hist: &History, events: &(dyn Fn(Event) + Sync), i: usize, u: &Update,
         config::log(&format!("history write failed: {e}"));
     }
     config::log(&format!("{} {} {} -> {}: {}", rec.provider, rec.name, rec.from, rec.to, o.detail()));
-    events(Event::Finished(i, o.clone()));
+    events(Event::Finished(i, o.clone(), Box::new(rec.clone())));
     o
 }
 
@@ -534,8 +542,8 @@ fn run_group(
         let owner: Group = todo.iter().map(|&k| group[k]).collect();
         let live = Mutex::new((None, false));
         let on_line = |l: &str| {
-            if let Some(p) = marked_phase(l) {
-                return events(Event::Phase(owner.clone(), p));
+            if let Some(e) = marker(l, &owner) {
+                return events(e);
             }
             let (cur, quiet) = &mut *live.lock().unwrap();
             if let Some(k) = subject(l, &names).filter(|k| batch && *cur != Some(*k)) {
@@ -934,7 +942,8 @@ mod tests {
                 Event::Phase(g, p) => format!("{p:?} {g:?}"),
                 Event::Line(g, l) => format!("{g:?} {l}"),
                 Event::Current(i) => format!("current {i}"),
-                Event::Finished(i, _) => format!("finished {i}"),
+                Event::Bytes(..) => unreachable!(),
+                Event::Finished(i, _, r) => format!("finished {i} {}", r.name),
             });
         });
         assert!(out.iter().all(|o| matches!(o, Outcome::Success(v) if v == "2.0")), "{out:?}");
@@ -943,7 +952,7 @@ mod tests {
         assert_eq!(seen[..3], ["Waiting [0]", "Waiting [1]", "Waiting [2]"]);
         assert_eq!(
             seen[3..],
-            ["Installing [0, 1, 2]", "[0, 1, 2] Running preinstall", "current 1", "[0, 1, 2] ==> Pouring b--2.0.tar.gz", "Verifying [0, 1, 2]", "finished 0", "finished 1", "finished 2"],
+            ["Installing [0, 1, 2]", "[0, 1, 2] Running preinstall", "current 1", "[0, 1, 2] ==> Pouring b--2.0.tar.gz", "Verifying [0, 1, 2]", "finished 0 a", "finished 1 b", "finished 2 c"],
             "a line of a shared command belongs to all its steps; the package is a hint of its own"
         );
         assert_eq!((label(&steps, &[1]), label(&steps, &[0, 1, 2])), ("b".into(), "fake ×3".into()));
@@ -1109,7 +1118,11 @@ lz4 1.11.1 -> 1.12.0";
         let mut quiet = false;
         assert!(noise("==> Fetching stats from homebrew/cask", &mut quiet, false));
         assert!(!noise("Verified: 3.1.6, notarized", &mut quiet, false));
-        assert_eq!((marked_phase("::phase downloading"), marked_phase("downloading")), (Some(Phase::Downloading), None));
+        let g: Group = [3].into();
+        assert!(matches!(marker("::phase downloading", &g), Some(Event::Phase(_, Phase::Downloading))));
+        assert!(matches!(marker("::bytes 5 10", &g), Some(Event::Bytes(3, 5, Some(10)))));
+        assert!(matches!(marker("::bytes 5", &g), Some(Event::Bytes(3, 5, None))));
+        assert!(marker("Downloading https://x", &g).is_none() && marker("::bytes x", &g).is_none());
     }
 
     #[test]
