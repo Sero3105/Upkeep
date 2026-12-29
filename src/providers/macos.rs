@@ -42,7 +42,14 @@ impl Provider for SoftwareUpdate {
         if r.timed_out {
             return Err("softwareupdate timed out (network?)".into());
         }
-        res.updates = parse(&format!("{}\n{}", r.out, r.err), &os);
+        let text = format!("{}\n{}", r.out, r.err);
+        res.updates = parse(&text, &os);
+        // Exits 0 with "No new software available." when there is nothing. Anything it lists that we
+        // could not read, or any other answer, is a failed check: never "up to date".
+        let listed = text.matches("* Label:").count();
+        if !r.ok() || listed != res.updates.len() || (listed == 0 && !text.contains("No new software available")) {
+            return Err(format!("softwareupdate gave no usable answer (exit {}): {}", r.status, last_line(&text)));
+        }
         Ok(res)
     }
 
@@ -100,6 +107,11 @@ pub fn parse(text: &str, os_version: &str) -> Vec<Update> {
         }
     }
     out
+}
+
+/// Last non-empty line: where tools say what went wrong.
+pub fn last_line(text: &str) -> &str {
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("no output")
 }
 
 fn human_kib(s: &str) -> String {
@@ -193,6 +205,23 @@ mod tests {
         assert!(!u[1].requires_restart);
         assert_eq!(u[1].command.as_ref().unwrap()[3], "Command Line Tools for Xcode-27.1");
         assert!(parse("No new software available.", "27.0").is_empty());
+    }
+
+    #[test]
+    fn a_failed_check_is_an_error_and_is_checked_again() {
+        use crate::shell::mock::{MockRunner, ctx};
+        let list = "softwareupdate --list";
+        let c = ctx(MockRunner::new(&["softwareupdate"])
+            .on(list, 1, "Software Update Tool\n\nFinding available software\n")
+            .on(list, 0, "Can't connect to the Apple Software Update server.\n")
+            .on(list, 0, "* Label: Something-1\n\tNew layout: 1\n")
+            .on(list, 0, "Software Update Tool\n\nFinding available software\nNo new software available.\n"));
+        let reg: Vec<Box<dyn Provider>> = vec![Box::new(SoftwareUpdate)];
+        let scan = || crate::engine::scan(&c, &reg, false, &|_| {}).providers.remove(0).error;
+        assert!(scan().unwrap().contains("exit 1"));
+        assert!(scan().unwrap().contains("Can't connect"), "the failure was not cached");
+        assert!(scan().is_some(), "listed but unreadable");
+        assert!(SoftwareUpdate.scan(&c).unwrap().updates.is_empty());
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Its privileged helper installs updates: no password needed.
 
 use super::apps::MSUPDATE;
+use super::macos::last_line;
 use super::{Provider, plist_value};
 use crate::model::*;
 use crate::shell::Ctx;
@@ -33,7 +34,12 @@ impl Provider for MicrosoftAutoUpdate {
         if r.timed_out {
             return Err("msupdate timed out".into());
         }
-        Ok(ScanResult { updates: parse(&r.out), ..Default::default() })
+        let updates = parse(&r.out);
+        // Observed: "No updates available", exit 0. Its exit codes are undocumented, so the text decides.
+        if updates.is_empty() && !r.out.contains("No updates available") {
+            return Err(format!("msupdate gave no usable answer (exit {}): {}", r.status, last_line(&format!("{}\n{}", r.out, r.err))));
+        }
+        Ok(ScanResult { updates, ..Default::default() })
     }
 
     fn installed_version(&self, ctx: &Ctx, name: &str) -> Option<String> {
@@ -90,5 +96,16 @@ mod tests {
         assert!(u[0].command.as_ref().unwrap().contains(&"XCEL2019".to_string()));
         assert_eq!(u[0].download_size.as_deref(), Some("1031 MB"));
         assert!(parse("No updates available").is_empty());
+    }
+
+    #[test]
+    fn only_a_recognised_answer_means_no_updates() {
+        use crate::shell::mock::{MockRunner, ctx};
+        let list = format!("{MSUPDATE} --list --format plist");
+        let scan = |status, out: &str| MicrosoftAutoUpdate.scan(&ctx(MockRunner::new(&[]).on(&list, status, out)));
+        assert!(scan(0, "Checking for updates...\nNo updates available\nUpdate Assistant: Idle").unwrap().updates.is_empty());
+        assert!(scan(1, "No updates available").is_ok(), "exit codes are undocumented: the text decides");
+        assert!(scan(0, "Checking for updates...").is_err() && scan(1, "").is_err());
+        assert!(scan(0, "<plist><array><dict><key>New</key><string>x</string></dict></array></plist>").is_err());
     }
 }
