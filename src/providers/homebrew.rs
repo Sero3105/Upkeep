@@ -1,9 +1,11 @@
-use super::{Provider, argv, is_runtime_name};
+use super::macos::last_line;
+use super::{Provider, argv, is_runtime_name, mark, recent, unmark};
 use crate::model::*;
 use crate::shell::Ctx;
 use crate::version;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::Path;
 
 pub struct Homebrew;
 
@@ -13,6 +15,19 @@ fn brew(ctx: &Ctx, args: &[&str], secs: u64) -> crate::shell::RunResult {
     let mut a = vec!["brew"];
     a.extend_from_slice(args);
     ctx.runner.run(&a, &crate::shell::RunOpts { timeout: std::time::Duration::from_secs(secs), env: QUIET.to_vec(), ..Default::default() })
+}
+
+/// Set when `brew update` succeeds. 15 minutes: how often Homebrew rebuilds the lists it downloads.
+const UPDATED: &str = "brew-updated";
+const UPDATE_SECS: u64 = 900;
+
+/// Version of the keg in use (`opt/<name>` points to it) when several are installed.
+fn linked_keg(ctx: &Ctx, name: &str) -> Option<String> {
+    let name = name.rsplit('/').next()?; // taps: user/tap/name
+    ctx.cellars.iter().find_map(|c| {
+        let keg = std::fs::canonicalize(Path::new(c).parent()?.join("opt").join(name)).ok()?;
+        Some(keg.file_name()?.to_string_lossy().into_owned())
+    })
 }
 
 fn strs(v: &Value) -> Vec<String> {
@@ -33,11 +48,17 @@ impl Provider for Homebrew {
         ctx.has("brew")
     }
 
+    fn expire(&self) {
+        unmark(UPDATED);
+    }
+
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
         let mut res = ScanResult::default();
-        if ctx.config.refresh_indexes {
+        if ctx.config.refresh_indexes && !recent(UPDATED, UPDATE_SECS) {
             let r = brew(ctx, &["update", "--quiet"], 300);
-            if !r.ok() {
+            if r.ok() {
+                mark(UPDATED);
+            } else {
                 res.warnings.push(format!("brew update failed, results may be stale: {}", r.err.lines().last().unwrap_or("")));
             }
         }
@@ -53,8 +74,11 @@ impl Provider for Homebrew {
             return Err(format!("brew info failed: {}", info.err.trim()));
         }
         let info: Value = serde_json::from_str(&info.out).map_err(|e| format!("brew info: bad JSON: {e}"))?;
-        let outdated: Value = serde_json::from_str(&outdated.out).map_err(|e| format!("brew outdated: bad JSON: {e}"))?;
-        parse(&info, &outdated, &mut res);
+        if !outdated.ok() {
+            res.warnings.push(format!("brew outdated failed, some updates may be missing: {}", last_line(&outdated.err)));
+        }
+        let outdated: Value = serde_json::from_str(&outdated.out).map_err(|e| format!("brew outdated: bad JSON: {e}: {}", last_line(&outdated.err)))?;
+        parse(&info, &outdated, &|name| linked_keg(ctx, name), &mut res);
 
         let unused: Vec<&str> = auto.out.lines().filter(|l| !l.starts_with("==>") && !l.trim().is_empty()).map(str::trim).collect();
         if auto.ok() && !unused.is_empty() {
@@ -68,9 +92,12 @@ impl Provider for Homebrew {
     }
 
     fn installed_version(&self, ctx: &Ctx, name: &str) -> Option<String> {
+        if let Some(v) = linked_keg(ctx, name) {
+            return Some(v);
+        }
         for kind in ["--formula", "--cask"] {
             let r = brew(ctx, &["list", "--versions", kind, name], 30);
-            // "name 1.2 1.3": several kegs can coexist; the newest is the active one after upgrade.
+            // "name 1.2 1.3": several kegs, none linked: the newest.
             if let Some(v) = r.out.split_whitespace().skip(1).max_by(|a, b| version::compare(a, b)) {
                 return Some(v.to_string());
             }
@@ -79,13 +106,14 @@ impl Provider for Homebrew {
     }
 }
 
-pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
+/// `linked`: version in use of a formula, when known.
+pub fn parse(info: &Value, outdated: &Value, linked: &dyn Fn(&str) -> Option<String>, res: &mut ScanResult) {
     let empty = vec![];
     let formulae = info["formulae"].as_array().unwrap_or(&empty);
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
     for f in formulae {
         let name = f["name"].as_str().unwrap_or_default().to_string();
-        let ver = f["linked_keg"].as_str().map(String::from).or_else(|| {
+        let ver = linked(&name).or_else(|| f["linked_keg"].as_str().map(String::from)).or_else(|| {
             f["installed"].as_array().and_then(|a| a.last()).and_then(|i| i["version"].as_str()).map(String::from)
         });
         let on_request = f["installed"].as_array().and_then(|a| a.last()).is_some_and(|i| i["installed_on_request"].as_bool() == Some(true));
@@ -119,7 +147,10 @@ pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
         let token = c["token"].as_str().unwrap_or_default().to_string();
         let arts = c["artifacts"].as_array().cloned().unwrap_or_default();
         let needs_admin = arts.iter().any(|a| a.get("pkg").is_some() || a.get("installer").is_some());
-        let app = arts.iter().find_map(|a| a["app"].as_array().and_then(|x| x.first()).and_then(|x| x.as_str()).map(String::from));
+        // `target`: where Homebrew puts the app, which a cask may rename.
+        let app = arts.iter().filter(|a| a.get("app").is_some()).find_map(|a| {
+            a["target"].as_str().map(String::from).or_else(|| a["app"][0].as_str().map(|n| format!("/Applications/{n}")))
+        });
         let deprecated = c["deprecated"].as_bool() == Some(true) || c["disabled"].as_bool() == Some(true);
         res.installed.push(Installed {
             name: token.clone(),
@@ -127,7 +158,7 @@ pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
             category: Category::Apps,
             provider: "homebrew".into(),
             source: "Homebrew cask".into(),
-            path: app.as_ref().map(|a| format!("/Applications/{a}")),
+            path: app.clone(),
             note: c["auto_updates"].as_bool().filter(|b| *b).map(|_| "app updates itself".to_string()),
             key: None,
         });
@@ -148,12 +179,12 @@ pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
     }
     for o in outdated["formulae"].as_array().unwrap_or(&empty) {
         let name = o["name"].as_str().unwrap_or_default().to_string();
-        let current = o["installed_versions"].as_array().and_then(|a| a.last()).and_then(|v| v.as_str()).unwrap_or("?");
+        let current = linked(&name).or_else(|| Some(o["installed_versions"].as_array()?.last()?.as_str()?.to_string())).unwrap_or_else(|| "?".into());
         let mut u = Update {
             name: name.clone(),
             provider: "homebrew".into(),
             category: Category::Homebrew,
-            current: current.into(),
+            current,
             latest: o["current_version"].as_str().unwrap_or("?").into(),
             source: "Homebrew formula".into(),
             support: Support::Supported,
@@ -167,6 +198,9 @@ pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
             ..Default::default()
         };
         u.dependents.sort();
+        if version::is_newer(&u.current, &u.latest) {
+            u.notes.push(format!("goes back to an older version: Homebrew's maintainers replaced {} with {}", u.current, u.latest));
+        }
         if o["pinned"].as_bool() == Some(true) {
             u.support = Support::Manual;
             u.command = None;
@@ -193,8 +227,8 @@ pub fn parse(info: &Value, outdated: &Value, res: &mut ScanResult) {
             ..Default::default()
         };
         if let Some(a) = app {
-            u.notes.push(format!("replaces /Applications/{a}; quit the app first"));
-            u.app_path = Some(format!("/Applications/{a}"));
+            u.notes.push(format!("replaces {a}; quit the app first"));
+            u.app_path = Some(a);
         }
         if admin {
             u.notes.push("installer package: needs administrator password".into());
@@ -244,7 +278,7 @@ mod tests {
     fn parses_updates_dependencies_and_issues() {
         let (info, outdated) = fixtures();
         let mut r = ScanResult::default();
-        parse(&info, &outdated, &mut r);
+        parse(&info, &outdated, &|_| None, &mut r);
         assert_eq!(r.installed.len(), 7);
         let glib = r.updates.iter().find(|u| u.name == "glib").unwrap();
         assert_eq!((glib.current.as_str(), glib.latest.as_str()), ("2.88.3", "2.90.1"));
@@ -258,6 +292,57 @@ mod tests {
         assert!(r.issues.iter().any(|i| i.title.contains("oldtool") && i.severity == Severity::Warning));
         let chrome = r.installed.iter().find(|i| i.name == "google-chrome").unwrap();
         assert_eq!(chrome.path.as_deref(), Some("/Applications/Google Chrome.app"));
+    }
+
+    #[test]
+    fn a_formula_can_go_down_and_the_linked_keg_is_the_installed_one() {
+        let info = json!({"formulae": [{"name": "openssl@3", "linked_keg": null, "installed": [{"version": "3.5.10"}, {"version": "3.6.4"}]}],
+            "casks": [{"token": "cmm", "installed": "5.0", "artifacts": [{"app": ["CMM_5.app", {"target": "CMM.app"}], "target": "/Applications/CMM.app"}]}]});
+        let outdated = json!({"formulae": [{"name": "openssl@3", "installed_versions": ["3.6.4"], "current_version": "3.5.10"}], "casks": [{"name": "cmm", "installed_versions": ["5.0"], "current_version": "5.1"}]});
+        let mut r = ScanResult::default();
+        parse(&info, &outdated, &|_| None, &mut r);
+        let u = &r.updates[0];
+        assert!(u.support == Support::Supported && u.current == "3.6.4" && u.notes[0].contains("older version"), "{:?}", u.notes);
+        assert_eq!(r.updates[1].app_path.as_deref(), Some("/Applications/CMM.app"), "renamed by the cask");
+        assert_eq!(r.installed[1].path.as_deref(), Some("/Applications/CMM.app"));
+
+        let tmp = std::env::temp_dir().join(format!("upkeep-opt-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("Cellar/openssl@3/3.5.10")).unwrap();
+        std::fs::create_dir_all(tmp.join("Cellar/openssl@3/3.6.4")).unwrap();
+        std::fs::create_dir_all(tmp.join("opt")).unwrap();
+        let _ = std::os::unix::fs::symlink("../Cellar/openssl@3/3.5.10", tmp.join("opt/openssl@3"));
+        let mut c = ctx(MockRunner::new(&["brew"]));
+        c.cellars = vec![tmp.join("Cellar").to_string_lossy().into()];
+        assert_eq!(Homebrew.installed_version(&c, "openssl@3").as_deref(), Some("3.5.10"));
+        assert_eq!(Homebrew.installed_version(&c, "user/tap/openssl@3").as_deref(), Some("3.5.10"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn index_refresh_runs_again_only_when_old_failed_or_forced() {
+        let runner = std::sync::Arc::new(
+            MockRunner::new(&["brew"])
+                .on("brew update --quiet", 1, "")
+                .on("brew update --quiet", 0, "")
+                .on("brew info --json=v2 --installed", 0, "{}")
+                .on("brew outdated --json=v2", 0, "{}")
+                .on("brew autoremove --dry-run", 0, ""),
+        );
+        let mut c = ctx(MockRunner::new(&[]));
+        c.runner = runner.clone();
+        let refreshes = || runner.calls.lock().unwrap().iter().filter(|c| c.starts_with("brew update")).count();
+        Homebrew.expire();
+        assert!(Homebrew.scan(&c).unwrap().warnings[0].contains("may be stale"));
+        assert!(Homebrew.scan(&c).unwrap().warnings.is_empty());
+        assert_eq!(refreshes(), 2, "a failed refresh does not count as recent");
+        Homebrew.scan(&c).unwrap();
+        assert_eq!(refreshes(), 2, "just refreshed");
+        crate::config::write_atomic(UPDATED, &(crate::config::now() - UPDATE_SECS).to_string()).unwrap();
+        Homebrew.scan(&c).unwrap();
+        assert_eq!(refreshes(), 3, "too old");
+        Homebrew.expire();
+        Homebrew.scan(&c).unwrap();
+        assert_eq!(refreshes(), 4, "check again");
     }
 
     #[test]

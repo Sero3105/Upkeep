@@ -194,6 +194,8 @@ pub struct ProviderStatus {
     pub duration: f64,
     pub installed: usize,
     pub updates: usize,
+    /// The check failed or was partial (a feed did not answer…): `updates` = 0 then does not
+    /// mean "up to date".
     pub error: Option<String>,
 }
 
@@ -203,6 +205,7 @@ pub struct Snapshot {
     pub date: u64,
     pub installed: Vec<Installed>,
     pub updates: Vec<Update>,
+    /// Every failed or partial check: "everything is up to date" is only true when this is empty.
     pub warnings: Vec<String>,
     pub issues: Vec<HealthIssue>,
     pub providers: Vec<ProviderStatus>,

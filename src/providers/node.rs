@@ -26,7 +26,10 @@ impl Provider for Npm {
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
         let mut res = ScanResult::default();
         let ls = ctx.run(&["npm", "ls", "-g", "--depth=0", "--json"], 60);
-        let ls: Value = serde_json::from_str(&ls.out).unwrap_or(Value::Null);
+        let ls: Value = serde_json::from_str(&ls.out).unwrap_or_else(|_| {
+            res.warnings.push("npm ls failed: installed packages not listed".into());
+            Value::Null
+        });
         for (name, v) in ls["dependencies"].as_object().into_iter().flatten() {
             res.installed.push(Installed {
                 name: name.clone(),
@@ -48,6 +51,9 @@ impl Provider for Npm {
         let prefix = ctx.out(&["npm", "prefix", "-g"], 30).unwrap_or_default();
         let admin = !prefix.trim().is_empty() && !writable(&format!("{}/lib", prefix.trim()));
         let v: Value = serde_json::from_str(&r.out).map_err(|e| format!("npm outdated: bad JSON: {e}"))?;
+        if let Some(e) = failure(&v) {
+            res.warnings.push(format!("npm outdated failed: {e}"));
+        }
         res.updates = parse_outdated(&v, "npm", admin);
         Ok(res)
     }
@@ -57,6 +63,11 @@ impl Provider for Npm {
         let v: Value = serde_json::from_str(&r.out).ok()?;
         v["dependencies"][name]["version"].as_str().map(String::from)
     }
+}
+
+/// Offline, npm prints `{"error": {"code": …, "summary": …}}` where the packages would be.
+fn failure(v: &Value) -> Option<&str> {
+    ["summary", "message", "code"].iter().find_map(|k| v["error"][k].as_str())
 }
 
 /// `npm outdated -g --json` / `pnpm outdated -g --format json`: { name: { current, latest } }.
@@ -124,6 +135,9 @@ impl Provider for Pnpm {
         if !v.is_object() && !r.ok() {
             return Err(format!("pnpm outdated failed: {}", r.err.lines().next().unwrap_or("")));
         }
+        if let Some(e) = failure(&v) {
+            return Err(format!("pnpm outdated failed: {e}"));
+        }
         Ok(ScanResult { updates: parse_outdated(&v, "pnpm", false), ..Default::default() })
     }
 
@@ -154,5 +168,15 @@ mod tests {
         let ts = r.updates.iter().find(|u| u.name == "typescript").unwrap();
         assert_eq!(ts.command.as_ref().unwrap().join(" "), "npm install -g typescript@5.6.2");
         assert_eq!(ts.rollback.as_ref().unwrap().join(" "), "npm install -g typescript@5.4.0");
+    }
+
+    #[test]
+    fn npm_offline_is_not_up_to_date() {
+        let c = ctx(MockRunner::new(&["npm"])
+            .on("npm ls -g --depth=0 --json", 0, r#"{"dependencies": {"npm": {"version": "11.20.0"}}}"#)
+            .on("npm outdated -g --json", 1, r#"{"error": {"code": "ECONNREFUSED", "summary": "FetchError: request failed", "detail": ""}}"#)
+            .on("npm prefix -g", 0, "/tmp\n"));
+        let r = Npm.scan(&c).unwrap();
+        assert!(r.installed.len() == 1 && r.updates.is_empty() && r.warnings[0].contains("FetchError"));
     }
 }
