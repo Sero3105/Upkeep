@@ -9,10 +9,10 @@ use crate::config;
 use crate::shell::{RunOpts, Runner, SystemRunner};
 use crate::version;
 use std::cmp::Ordering;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 fn run(args: &[&str]) -> Result<String, String> {
@@ -343,21 +343,51 @@ impl Drop for Work {
     }
 }
 
-/// What identifies the file a server sent (strong ETag, else its date), from the last response.
-fn validator(headers: &str) -> Option<String> {
-    let (mut sent, mut etag, mut date) = (false, None, None);
+/// A line for Upkeep itself (see `executor::marker`), at once: stdout is a pipe.
+fn tell(line: &str) {
+    let mut o = std::io::stdout();
+    let _ = writeln!(o, "::{line}").and_then(|_| o.flush());
+}
+
+/// Wait for a download, reporting about once a second the bytes `progress` knows of, done and total.
+fn follow(child: &mut Child, progress: impl Fn() -> Option<(u64, Option<u64>)>, mut report: impl FnMut(&str)) {
+    let mut last = None;
+    for tick in 0.. {
+        let running = matches!(child.try_wait(), Ok(None));
+        if tick % 10 == 0 || !running {
+            let now = progress();
+            if let Some((done, total)) = now.filter(|_| now != last) {
+                report(&format!("bytes {done}{}", total.map(|t| format!(" {t}")).unwrap_or_default()));
+                last = now;
+            }
+        }
+        if !running {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// From the last response, if it carries the file: what identifies that file (strong ETag, else
+/// its date), and its full size.
+fn answer(headers: &str) -> (Option<String>, Option<u64>) {
+    let (mut status, mut etag, mut date, mut size) = ("", None, None, None);
     for l in headers.lines() {
         if l.starts_with("HTTP/") {
-            (sent, etag, date) = (matches!(l.split(' ').nth(1), Some("200" | "206")), None, None);
+            (status, etag, date, size) = (l.split(' ').nth(1).unwrap_or(""), None, None, None);
         } else if let Some((k, v)) = l.split_once(':') {
+            let v = v.trim();
             match k.to_ascii_lowercase().as_str() {
-                "etag" if !v.trim().starts_with("W/") => etag = Some(v.trim().to_string()),
-                "last-modified" => date = Some(v.trim().to_string()),
+                "etag" if !v.starts_with("W/") => etag = Some(v.to_string()),
+                "last-modified" => date = Some(v.to_string()),
+                "content-length" if status == "200" => size = v.parse().ok(),
+                // "bytes 100-199/200": the length of a resumed answer is only what was missing.
+                "content-range" if status == "206" => size = v.rsplit('/').next().and_then(|n| n.parse().ok()),
                 _ => {}
             }
         }
     }
-    etag.or(date).filter(|_| sent)
+    if matches!(status, "200" | "206") { (etag.or(date), size) } else { (None, None) }
 }
 
 /// Fetch `url` into `file`, continuing what an earlier try left there if the server still has the
@@ -376,7 +406,7 @@ fn download(url: &str, file: &Path) -> Result<(), String> {
         if attempt > 0 {
             std::thread::sleep(Duration::from_secs(2));
         }
-        if let Some(t) = validator(&read(&headers)) {
+        if let Some(t) = answer(&read(&headers)).0 {
             let _ = std::fs::write(&tag, t);
         }
         let same = read(&tag);
@@ -389,7 +419,10 @@ fn download(url: &str, file: &Path) -> Result<(), String> {
         if partial {
             c.args(["-H", &format!("If-Range: {same}")]);
         }
-        let out = c.arg(url).stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
+        let fail = |e| format!("curl: {e}");
+        let mut child = c.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(fail)?;
+        follow(&mut child, || Some((file.metadata().ok()?.len(), answer(&read(&headers)).1)), tell);
+        let out = child.wait_with_output().map_err(fail)?;
         error = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let refused = error.contains("error: 4") && !error.contains("error: 429") && !error.contains("error: 408");
         match out.status.code() {
@@ -405,6 +438,34 @@ fn download(url: &str, file: &Path) -> Result<(), String> {
         }
     }
     Err(format!("download failed: {error}"))
+}
+
+/// Bytes of a download Homebrew is still working on. `cached` is what `brew --cache` prints:
+/// ".../<sha256 of the URL>--<name>"; meanwhile the file is "<sha256>[--<name>].incomplete".
+/// Homebrew's own business: when that changes, there is simply nothing to report.
+fn incomplete(cached: &Path) -> Option<u64> {
+    let name = cached.file_name()?.to_string_lossy();
+    let sha = name.split("--").next().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let part = std::fs::read_dir(cached.parent()?).ok()?.flatten().find(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        n.starts_with(sha) && n.ends_with(".incomplete")
+    })?;
+    Some(part.metadata().ok()?.len())
+}
+
+fn fetch_cask(token: &str) -> Result<PathBuf, String> {
+    let cache = || run(&["brew", "--cache", "--cask", token]).map(|p| PathBuf::from(p.trim()));
+    let mut child = Command::new("brew").args(["fetch", "--cask", token]).env("HOMEBREW_NO_AUTO_UPDATE", "1").spawn().map_err(|e| e.to_string())?;
+    // Asked meanwhile, only for the progress: brew takes a moment to answer.
+    let early = std::sync::OnceLock::new();
+    std::thread::scope(|s| {
+        s.spawn(|| cache().map(|p| early.set(p)));
+        follow(&mut child, || Some((incomplete(early.get()?)?, None)), tell);
+    });
+    if !child.wait().is_ok_and(|s| s.success()) {
+        return Err(format!("brew fetch --cask {token} failed"));
+    }
+    cache() // Again: the name can change once the server has answered.
 }
 
 /// `source`: an https URL (vendor feed) or `cask:<token>` (vendor download fetched by Homebrew,
@@ -431,14 +492,11 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
     }
 
     let mut tmp = Work::open(app)?;
+    tell("phase downloading");
     let file = match source.strip_prefix("cask:") {
         Some(token) => {
             println!("Fetching cask {token} with Homebrew");
-            let st = Command::new("brew").args(["fetch", "--cask", token]).env("HOMEBREW_NO_AUTO_UPDATE", "1").status().map_err(|e| e.to_string())?;
-            if !st.success() {
-                return Err(format!("brew fetch --cask {token} failed"));
-            }
-            PathBuf::from(run(&["brew", "--cache", "--cask", token])?.trim())
+            fetch_cask(token)?
         }
         None => {
             let f = tmp.dir.join("download");
@@ -450,6 +508,7 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         }
     };
 
+    tell("phase installing");
     let mut head = vec![];
     std::fs::File::open(&file).and_then(|f| f.take(8).read_to_end(&mut head)).map_err(|e| format!("{}: {e}", file.display()))?;
     let lower = format!("{source} {}", file.display()).to_lowercase();
@@ -476,6 +535,7 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         tmp.clear();
     }
     let new = staged.as_ref().map_or(&found, |s| &s.new);
+    tell("phase verifying");
     println!("Verifying signature of {}", new.display());
     verify(r, new, &old_team)?;
     if plist(new, "CFBundleIdentifier").as_ref() != Some(&id) {
@@ -490,6 +550,7 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         return Ok(format!("ready to install {}", ver.0));
     };
 
+    tell("phase installing");
     // Previous version → backup (copy, so a failure below never leaves the app missing).
     let backup = backup_path(&app.to_string_lossy(), &old.0);
     save_backup(app, &backup, &id)?;
@@ -570,7 +631,6 @@ fn restore_with(r: &dyn Runner, backup: &str, app: &str) -> Result<String, Strin
 mod tests {
     use super::*;
     use crate::shell::RunResult;
-    use std::io::Write;
     use std::sync::Mutex;
 
     /// Empty folder removed at the end of the test.
@@ -807,10 +867,28 @@ mod tests {
     }
 
     #[test]
-    fn validator_reads_the_last_real_answer() {
-        assert_eq!(validator("HTTP/2 302\r\netag: \"r\"\r\n\r\nHTTP/2 200\r\nETag: \"f\"\r\nlast-modified: D\r\n").as_deref(), Some("\"f\""));
-        assert_eq!(validator("HTTP/1.1 206 Partial\r\nETag: W/\"weak\"\r\nLast-Modified: Tue, 1 Dec\r\n").as_deref(), Some("Tue, 1 Dec"));
-        assert_eq!(validator("HTTP/1.1 503 Busy\r\nETag: \"error page\"\r\n"), None);
+    fn reads_the_last_real_answer() {
+        let a = |h| { let (tag, size) = answer(h); (tag.unwrap_or_default(), size) };
+        assert_eq!(a("HTTP/2 302\r\netag: \"r\"\r\ncontent-length: 5\r\n\r\nHTTP/2 200\r\nETag: \"f\"\r\nlast-modified: D\r\n"), ("\"f\"".into(), None));
+        assert_eq!(a("HTTP/1.1 206 Partial\r\nContent-Length: 100\r\nContent-Range: bytes 100-199/200\r\nETag: W/\"weak\"\r\nLast-Modified: Tue, 1 Dec\r\n"), ("Tue, 1 Dec".into(), Some(200)));
+        assert_eq!(a("HTTP/1.1 200 OK\r\nContent-Length: 200\r\n"), (String::new(), Some(200)));
+        assert_eq!(a("HTTP/1.1 206 Partial\r\nContent-Range: bytes 1-2/*\r\n").1, None);
+        assert_eq!(a("HTTP/1.1 503 Busy\r\nContent-Length: 9\r\nETag: \"error page\"\r\n"), (String::new(), None));
+    }
+
+    #[test]
+    fn reports_known_bytes_while_a_download_runs() {
+        let t = tmp();
+        let (sha, lines) = ("a".repeat(64), Mutex::new(vec![]));
+        let cached = t.0.join(format!("{sha}--Foo.dmg"));
+        let part = t.0.join(format!("{sha}.incomplete"));
+        std::fs::write(t.0.join(format!("{}.incomplete", "b".repeat(64))), "another download").unwrap();
+        let mut c = Command::new("sh").args(["-c", r#"sleep 0.5; printf 12345 > "$1"; sleep 1.5; printf 678 >> "$1""#, "sh"]).arg(&part).spawn().unwrap();
+        follow(&mut c, || Some((incomplete(&cached)?, None)), |l| lines.lock().unwrap().push(l.to_string()));
+        assert_eq!(*lines.lock().unwrap(), ["bytes 5", "bytes 8"]);
+        assert!(incomplete(&t.0.join("Foo.dmg")).is_none() && incomplete(Path::new("/nonexistent/x")).is_none());
+        let mut c = Command::new("true").spawn().unwrap();
+        follow(&mut c, || Some((3, Some(10))), |l| assert_eq!(l, "bytes 3 10"));
     }
 
     #[test]
