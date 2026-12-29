@@ -11,7 +11,7 @@ use crate::history::{self, History, Record};
 use crate::model::Update;
 use crate::planner::Step;
 use crate::providers::Provider;
-use crate::shell::{CancelToken, Ctx, RunOpts, RunResult};
+use crate::shell::{CancelToken, Ctx, RunOpts, RunResult, STOP_GENTLY};
 use crate::version;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -372,7 +372,7 @@ fn noise(l: &str, quiet: &mut bool, brew: bool) -> bool {
         } else if h.contains(' ') {
             *quiet = false;
         }
-    } else if !brew || ["Error", "Warning", "🍺"].iter().any(|p| l.starts_with(p)) {
+    } else if !brew || ["Error", "Warning", "🍺", "Stopping"].iter().any(|p| l.starts_with(p)) {
         *quiet = false;
     }
     *quiet || l.starts_with("Removing: ")
@@ -523,7 +523,7 @@ fn run_group(
         let timeout = ctx.config.command_timeout * todo.len() as u64;
         let r = ctx.runner.run(
             &argv,
-            &RunOpts { timeout: Duration::from_secs(timeout), env: tool_env(&steps[group[first]].update.provider, &cmd), on_line: Some(&on_line), cancel: Some(token), detach_tty: !interactive },
+            &RunOpts { timeout: Duration::from_secs(timeout), env: tool_env(&steps[group[first]].update.provider, &cmd), on_line: Some(&on_line), cancel: Some(token), detach_tty: !interactive, stop: STOP_GENTLY },
         );
         todo.iter().for_each(|&k| {
             control.running.lock().unwrap().remove(&group[k]);
@@ -595,7 +595,7 @@ pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, intera
     let started = Instant::now();
     let r = ctx.runner.run(
         &argv,
-        &RunOpts { timeout: Duration::from_secs(ctx.config.command_timeout), on_line: Some(on_line), detach_tty: !interactive, ..Default::default() },
+        &RunOpts { timeout: Duration::from_secs(ctx.config.command_timeout), on_line: Some(on_line), detach_tty: !interactive, stop: STOP_GENTLY, ..Default::default() },
     );
     let verified = providers.iter().find(|p| p.id() == rec.provider).and_then(|p| p.installed_version(ctx, &rec.name));
     let o = if !r.ok() {

@@ -39,6 +39,14 @@ impl CancelToken {
     }
 }
 
+/// Signals that stop a command, each with the time since the first one.
+pub type Stop = [(libc::c_int, Duration)];
+/// For commands that only read.
+pub const STOP_NOW: &Stop = &[(libc::SIGTERM, Duration::ZERO), (libc::SIGKILL, Duration::from_secs(5))];
+/// For commands that change something: SIGINT is the only signal Homebrew holds back in its critical
+/// sections, and it needs time to put things back.
+pub const STOP_GENTLY: &Stop = &[(libc::SIGINT, Duration::ZERO), (libc::SIGTERM, Duration::from_secs(60)), (libc::SIGKILL, Duration::from_secs(70))];
+
 pub struct RunOpts<'a> {
     pub timeout: Duration,
     pub env: Vec<(&'a str, &'a str)>,
@@ -47,11 +55,13 @@ pub struct RunOpts<'a> {
     /// New session without a controlling terminal: a `sudo` prompt then fails cleanly
     /// instead of grabbing the TUI's terminal. False for interactive CLI runs.
     pub detach_tty: bool,
+    /// How to stop it when it is cancelled or out of time.
+    pub stop: &'a Stop,
 }
 
 impl Default for RunOpts<'_> {
     fn default() -> Self {
-        RunOpts { timeout: Duration::from_secs(60), env: vec![], on_line: None, cancel: None, detach_tty: true }
+        RunOpts { timeout: Duration::from_secs(60), env: vec![], on_line: None, cancel: None, detach_tty: true, stop: STOP_NOW }
     }
 }
 
@@ -159,7 +169,8 @@ impl Runner for SystemRunner {
         let (mut out, mut err) = (String::new(), String::new());
         let deadline = Instant::now() + o.timeout;
         let (mut timed_out, mut cancelled) = (false, false);
-        let mut killed_at: Option<Instant> = None;
+        let mut stops = o.stop.iter().peekable();
+        let mut stopped_at: Option<Instant> = None;
         let mut exited_at: Option<Instant> = None;
         let signal = |sig| unsafe { libc::kill(if o.detach_tty { -pid } else { pid }, sig) };
         loop {
@@ -178,14 +189,18 @@ impl Runner for SystemRunner {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            if killed_at.is_none() && (o.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || Instant::now() > deadline) {
+            if stopped_at.is_none() && (o.cancel.as_ref().is_some_and(|c| c.is_cancelled()) || Instant::now() > deadline) {
                 cancelled = o.cancel.as_ref().is_some_and(|c| c.is_cancelled());
                 timed_out = !cancelled;
-                signal(libc::SIGTERM);
-                killed_at = Some(Instant::now());
-            } else if killed_at.is_some_and(|k| k.elapsed() > Duration::from_secs(5)) {
-                signal(libc::SIGKILL);
+                stopped_at = Some(Instant::now());
+                if let (Some(f), Some((_, max))) = (o.on_line, o.stop.last()) {
+                    f(&format!("Stopping: it gets up to {} s to end cleanly", max.as_secs()));
+                }
             }
+            if let Some(t) = stopped_at
+                && let Some((sig, _)) = stops.next_if(|(_, after)| t.elapsed() >= *after) {
+                    signal(*sig);
+                }
             // A grandchild may keep the pipes open after the child exits: don't wait forever.
             if exited_at.is_none() && matches!(child.try_wait(), Ok(Some(_))) {
                 exited_at = Some(Instant::now());
@@ -358,5 +373,26 @@ mod tests {
         let slow = r.run(&["sleep", "5"], &RunOpts { timeout: Duration::from_millis(300), ..Default::default() });
         assert!(slow.timed_out && !slow.ok());
         assert_eq!(r.run(&["definitely-not-a-cmd-xyz"], &RunOpts::default()).status, 127);
+    }
+
+    #[test]
+    fn stops_with_each_signal_in_turn() {
+        let ms = Duration::from_millis;
+        let gently: &Stop = &[(libc::SIGINT, ms(0)), (libc::SIGTERM, ms(300)), (libc::SIGKILL, ms(600))];
+        assert!(STOP_GENTLY.iter().map(|s| s.0).eq(gently.iter().map(|s| s.0)));
+        let run = |traps: &str, stop| {
+            let (token, script) = (CancelToken::default(), format!("{traps}; echo up; while :; do sleep 0.05; done"));
+            let cancel = |_: &str| token.cancel(); // only once the traps are set
+            let t = Instant::now();
+            let r = SystemRunner::new().run(&["sh", "-c", &script], &RunOpts { on_line: Some(&cancel), cancel: Some(token.clone()), stop, ..Default::default() });
+            assert!(r.cancelled && !r.ok());
+            (r.status, t.elapsed())
+        };
+        assert_eq!(run("trap 'exit 2' INT; trap 'exit 15' TERM", gently).0, 2, "SIGINT first");
+        let (status, took) = run("trap '' INT; trap 'exit 15' TERM", gently);
+        assert!(status == 15 && took >= ms(300), "SIGTERM after the wait: {status} {took:?}");
+        let (status, took) = run("trap '' INT TERM", gently);
+        assert!(status == 128 + libc::SIGKILL && took >= ms(600), "SIGKILL last: {status} {took:?}");
+        assert_eq!(run("trap 'exit 2' INT; trap 'exit 15' TERM", STOP_NOW).0, 15, "a scan is stopped at once");
     }
 }
