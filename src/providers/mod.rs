@@ -13,6 +13,7 @@ mod python;
 mod runtimes;
 mod tools;
 
+use crate::config;
 use crate::model::{Category, ScanResult};
 use crate::shell::Ctx;
 
@@ -35,6 +36,8 @@ pub trait Provider: Send + Sync {
     fn cache_secs(&self) -> u64 {
         0
     }
+    /// "Check again": forget how recently this provider's lists were downloaded.
+    fn expire(&self) {}
     /// Installed version right now, for pre-checks and post-update verification. None = can't verify.
     fn installed_version(&self, _ctx: &Ctx, _name: &str) -> Option<String> {
         None
@@ -60,6 +63,22 @@ pub fn registry() -> Vec<Box<dyn Provider>> {
         Box::new(tools::Tools),
         Box::new(docker::Docker),
     ]
+}
+
+/// Was `stamp` marked less than `secs` ago? Only a success marks it, so a failure is retried.
+fn recent(stamp: &str, secs: u64) -> bool {
+    let at = std::fs::read_to_string(config::path(stamp)).ok().and_then(|s| s.parse().ok());
+    at.and_then(|t: u64| config::now().checked_sub(t)).is_some_and(|age| age < secs)
+}
+
+fn mark(stamp: &str) {
+    if let Err(e) = config::write_atomic(stamp, &config::now().to_string()) {
+        config::log(&format!("could not save {stamp}: {e}"));
+    }
+}
+
+fn unmark(stamp: &str) {
+    let _ = std::fs::remove_file(config::path(stamp));
 }
 
 /// Formula names that are language runtimes (version jumps can break projects).

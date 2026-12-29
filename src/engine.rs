@@ -44,6 +44,9 @@ pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], fresh: bool, progress: &
 /// Like `scan`, handing out the merged picture so far each time a provider answers. The last one
 /// equals the returned snapshot: results are always merged in registry order, not arrival order.
 pub fn scan_live(ctx: &Ctx, providers: &[Box<dyn Provider>], fresh: bool, on_source: &(dyn Fn(&ProviderStatus, Snapshot) + Sync)) -> Snapshot {
+    if fresh {
+        providers.iter().for_each(|p| p.expire());
+    }
     let cache = if fresh { SlowCache::new() } else { load_slow() };
     let now = config::now();
     let cached = |p: &dyn Provider| cache.get(p.id()).filter(|(t, _)| now.saturating_sub(*t) < p.cache_secs()).map(|(_, r)| r.clone());
@@ -91,6 +94,9 @@ pub fn scan_live(ctx: &Ctx, providers: &[Box<dyn Provider>], fresh: bool, on_sou
     if changed {
         save_slow(&slow);
     }
+    for u in results.iter().flat_map(|(_, r)| &r.updates).filter(|u| stray_downgrade(u)) {
+        config::log(&format!("ignored downgrade offered by {}: {} {} → {}", u.source, u.name, u.current, u.latest));
+    }
     assemble(results.iter(), now, &ctx.config)
 }
 
@@ -107,31 +113,28 @@ fn assemble<'a>(results: impl Iterator<Item = &'a (ProviderStatus, ScanResult)>,
     snap
 }
 
+/// An *older* version offered as an update (e.g. a vendor feed behind the installed app). Homebrew
+/// formulae are the exception: there the maintainers went back to an older version on purpose.
+fn stray_downgrade(u: &Update) -> bool {
+    crate::version::is_newer(&u.current, &u.latest) && !(u.provider == "homebrew" && u.source == "Homebrew formula")
+}
+
 /// Cross-provider cleanup, kept out of providers so they stay independent.
 pub fn merge(snap: &mut Snapshot, cfg: &config::Config) {
     // Apps installed by a Homebrew cask: the cask is the update channel.
-    let cask_paths: HashSet<String> = snap.installed.iter().filter(|i| i.source == "Homebrew cask").filter_map(|i| i.path.clone()).collect();
-    let mut cask_apps = HashSet::new();
+    let cask_paths: HashMap<String, String> = snap.installed.iter().filter(|i| i.provider == "homebrew").filter_map(|i| Some((i.path.clone()?, i.name.clone()))).collect();
+    let mut cask_apps = HashMap::new();
     for i in snap.installed.iter_mut().filter(|i| i.provider == "apps") {
-        if i.path.as_ref().is_some_and(|p| cask_paths.contains(p)) {
+        if let Some(cask) = i.path.as_ref().and_then(|p| cask_paths.get(p)) {
             i.source = "Homebrew cask".into();
             i.note = None;
-            cask_apps.insert(i.name.clone());
+            cask_apps.insert(i.name.clone(), cask.clone());
         }
     }
     // Same app reported by the Homebrew provider and by the apps provider: keep Homebrew's.
     let brew_casks: HashSet<String> = snap.updates.iter().filter(|u| u.provider == "homebrew" && u.source == "Homebrew cask").map(|u| u.name.clone()).collect();
-    snap.updates.retain(|u| {
-        u.provider != "apps" || !(u.cask.as_ref().is_some_and(|c| brew_casks.contains(c)) || (u.cask.is_none() && cask_apps.contains(&u.name) && !brew_casks.is_empty()))
-    });
-    // A source offering an *older* version (e.g. a reverted formula) is not an update: don't list it.
-    snap.updates.retain(|u| {
-        let down = crate::version::is_newer(&u.current, &u.latest);
-        if down {
-            config::log(&format!("ignored downgrade offered by {}: {} {} → {}", u.source, u.name, u.current, u.latest));
-        }
-        !down
-    });
+    snap.updates.retain(|u| u.provider != "apps" || !u.cask.as_ref().or(cask_apps.get(&u.name)).is_some_and(|c| brew_casks.contains(c)));
+    snap.updates.retain(|u| !stray_downgrade(u));
     let before = snap.updates.len();
     snap.updates.retain(|u| !cfg.is_excluded(&u.id(), &u.name));
     snap.excluded = before - snap.updates.len();
@@ -238,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn merge_relabels_cask_apps_and_applies_exclusions() {
+    fn merge_matches_apps_to_their_cask_and_drops_stray_downgrades() {
         let mut snap = Snapshot::default();
         snap.installed.push(Installed { name: "google-chrome".into(), provider: "homebrew".into(), source: "Homebrew cask".into(), path: Some("/Applications/Google Chrome.app".into()), ..Default::default() });
         snap.installed.push(Installed { name: "Google Chrome".into(), provider: "apps".into(), source: "manual".into(), path: Some("/Applications/Google Chrome.app".into()), note: Some("update not verifiable".into()), ..Default::default() });
@@ -246,14 +249,19 @@ mod tests {
         snap.updates.push(Update { name: "Google Chrome".into(), provider: "apps".into(), cask: Some("google-chrome".into()), ..Default::default() });
         snap.updates.push(Update { name: "Slack".into(), provider: "apps".into(), cask: Some("slack".into()), ..Default::default() });
         snap.updates.push(Update { name: "node".into(), provider: "homebrew".into(), ..Default::default() });
-        snap.updates.push(Update { name: "openssl@3".into(), provider: "homebrew".into(), current: "3.6.4".into(), latest: "3.5.9".into(), support: Support::Supported, command: Some(vec!["brew".into()]), ..Default::default() });
+        snap.installed.push(Installed { name: "zed".into(), provider: "homebrew".into(), source: "Homebrew cask".into(), path: Some("/Applications/Zed.app".into()), ..Default::default() });
+        snap.installed.push(Installed { name: "Zed".into(), provider: "apps".into(), path: Some("/Applications/Zed.app".into()), ..Default::default() });
+        snap.updates.push(Update { name: "Zed".into(), provider: "apps".into(), current: "1.0".into(), latest: "1.1".into(), ..Default::default() });
+        let down = |provider: &str, source: &str, name: &str| Update { name: name.into(), provider: provider.into(), source: source.into(), current: "3.6.4".into(), latest: "3.5.10".into(), category: Category::Homebrew, ..Default::default() };
+        snap.updates.push(down("homebrew", "Homebrew formula", "openssl@3"));
+        snap.updates.push(down("homebrew", "Homebrew cask", "old-cask"));
+        snap.updates.push(down("apps", "Sparkle feed (vendor)", "Old Feed"));
         let cfg = config::Config { excluded: vec!["homebrew:node".into()], ..Default::default() };
         merge(&mut snap, &cfg);
         assert_eq!(snap.installed[1].source, "Homebrew cask");
         assert_eq!(snap.unverifiable(), 0);
-        assert_eq!(snap.updates.len(), 2, "chrome deduped, slack kept, openssl downgrade dropped");
-        assert_eq!(snap.updates[0].name, "google-chrome");
-        assert!(!snap.updates.iter().any(|u| u.name == "openssl@3"), "a downgrade is not an update");
+        let names: Vec<&str> = snap.updates.iter().map(|u| u.name.as_str()).collect();
+        assert_eq!(names, ["google-chrome", "Slack", "Zed", "openssl@3"], "chrome deduped; Zed's own cask is current, so its update stays; only a formula may go down");
         assert_eq!(snap.excluded, 1);
     }
 }
