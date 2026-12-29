@@ -80,6 +80,9 @@ pub enum Event {
     /// Homebrew seems to be on this step of a shared command now. A hint read from its wording, for
     /// display only: never use it to decide what a line belongs to or how a step went.
     Current(usize),
+    /// The step gets the real terminal (true), where sudo may ask for the password, or gives it back
+    /// (false). Print nothing in between but this step's own output.
+    Terminal(usize, bool),
     /// Bytes downloaded so far and in total, when the command knows them.
     Bytes(usize, u64, Option<u64>),
     /// Final result and its history record (id for `history --show`, command, output, duration).
@@ -158,6 +161,90 @@ impl Control {
     }
     fn skipped(&self, i: usize) -> bool {
         self.skip.lock().unwrap().contains(&i)
+    }
+}
+
+/// One Upkeep at a time changes the system. The system drops the lock if the process dies.
+fn lock(file: &str, wait: Duration) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(config::root()).map_err(|e| format!("{}: {e}", config::root().display()))?;
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(config::path(file)).map_err(|e| format!("{file}: {e}"))?;
+    let t = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(std::fs::TryLockError::Error(e)) => return Err(format!("{file}: {e}")),
+            Err(_) if t.elapsed() >= wait => return Err("Another Upkeep is installing right now. Wait until it is done, then try again.".into()),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// Long enough for another Upkeep that is only starting up (`recover` holds the lock for a moment).
+const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Held for a whole run, from `begin` to the last step.
+pub struct Run(#[expect(dead_code)] std::fs::File);
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(config::path(config::JOURNAL));
+    }
+}
+
+/// Call before `execute` and keep the result until it returns. Err = nothing may start; tell the user why.
+pub fn begin(steps: &[Step]) -> Result<Run, String> {
+    if let Some(why) = crate::planner::no_room(steps) {
+        return Err(why);
+    }
+    let f = lock(config::LOCK, LOCK_WAIT)?;
+    write_journal(config::JOURNAL, steps)?;
+    Ok(Run(f))
+}
+
+fn write_journal(file: &str, steps: &[Step]) -> Result<(), String> {
+    let v: Vec<&Update> = steps.iter().map(|s| &s.update).collect();
+    config::write_atomic(file, &serde_json::to_string(&v).unwrap())?;
+    // On the disk before anything is installed: it has to survive a power cut.
+    std::fs::File::open(config::path(file)).and_then(|f| f.sync_all()).map_err(|e| format!("{file}: {e}"))
+}
+
+/// At launch: put right what a crash during a run left behind. Returns what to tell the user.
+pub fn recover(ctx: &Ctx, providers: &[Box<dyn Provider>]) -> Option<String> {
+    let _lock = lock(config::LOCK, Duration::ZERO).ok()?; // taken: that run is alive, not crashed
+    // App bundles left half replaced are put right here, while the lock is held and before versions are read.
+    read_journal(ctx, providers, config::JOURNAL)
+}
+
+fn read_journal(ctx: &Ctx, providers: &[Box<dyn Provider>], file: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config::path(file)).ok()?;
+    let updates: Vec<Update> = serde_json::from_str(&text).unwrap_or_default();
+    let mut msg = String::from("The last install was interrupted. Installed now:");
+    let mut done = vec![];
+    for u in &updates {
+        let v = providers.iter().find(|p| p.id() == u.provider).and_then(|p| p.installed_version(ctx, &u.name));
+        msg += &match v {
+            Some(v) if reached(u, &v) => {
+                done.push(u);
+                format!("\n  ✓ {} {v}: finished", u.name)
+            }
+            Some(v) => format!("\n  ✗ {} {v}: not updated to {}", u.name, u.latest),
+            None => format!("\n  ? {}: version could not be read", u.name),
+        };
+    }
+    config::log(&msg);
+    crate::engine::forget(&updates.iter().map(|u| u.provider.as_str()).collect::<Vec<_>>());
+    crate::engine::drop_done_saved(&done);
+    let _ = std::fs::remove_file(config::path(file));
+    Some(msg)
+}
+
+/// Is the target installed? A newer version will do, unless the target has a lower number than what
+/// was installed (Homebrew does that when a formula changes its version scheme): then only that one.
+fn reached(u: &Update, v: &str) -> bool {
+    if version::is_newer(&u.current, &u.latest) {
+        version::compare(v, &u.latest) == std::cmp::Ordering::Equal
+    } else {
+        !version::is_newer(&u.latest, v)
     }
 }
 
@@ -517,7 +604,7 @@ fn run_group(
             Some(Outcome::Skipped("no command: manual update".into()))
         } else {
             // Already done (e.g. pulled in by an earlier dependency upgrade, or a previous interrupted run).
-            installed(i).filter(|v| !version::is_newer(&u.latest, v)).map(Outcome::AlreadyCurrent)
+            installed(i).filter(|v| reached(u, v)).map(Outcome::AlreadyCurrent)
         };
         if let Some(o) = early {
             out[k] = Some(finish(hist, events, i, u, &mut recs[k], o));
@@ -571,9 +658,16 @@ fn run_group(
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
         let timeout = ctx.config.command_timeout * todo.len() as u64;
-        let run = |detach_tty| {
+        let run = |detach_tty: bool| {
             let env = tool_env(&steps[group[first]].update.provider, &cmd);
-            ctx.runner.run(&argv, &RunOpts { timeout: Duration::from_secs(timeout), env, on_line: Some(&on_line), cancel: Some(token.clone()), detach_tty, stop: STOP_GENTLY })
+            if !detach_tty {
+                events(Event::Terminal(group[first], true));
+            }
+            let r = ctx.runner.run(&argv, &RunOpts { timeout: Duration::from_secs(timeout), env, on_line: Some(&on_line), cancel: Some(token.clone()), detach_tty, stop: STOP_GENTLY });
+            if !detach_tty {
+                events(Event::Terminal(group[first], false));
+            }
+            r
         };
         // The terminal goes only to a step that needs a password. A process group of its own would not
         // do for the others: a background group that asks for one is suspended (SIGTTIN) and hangs.
@@ -584,13 +678,15 @@ fn run_group(
             r = run(false);
         }
         control.running.lock().unwrap().extend(todo.iter().map(|&k| (group[k], None)));
+        let took = started.elapsed().as_secs_f64();
+        let batch_id = history::new_id();
         events(Event::Phase(owner.clone(), Phase::Verifying));
         let tail: Vec<String> = tail.into_inner().unwrap().into();
         for &k in &todo {
             let i = group[k];
             let u = &steps[i].update;
             let v = installed(i);
-            let updated = v.clone().filter(|v| !version::is_newer(&u.latest, v));
+            let updated = v.clone().filter(|v| reached(u, v));
             let o = if batch && updated.is_none() && !control.aborted() {
                 // The shared command failed, or left this one behind.
                 events(Event::Phase([i].into(), Phase::Waiting));
@@ -607,7 +703,7 @@ fn run_group(
                 Outcome::Failed(explain(&r))
             } else {
                 match v {
-                    Some(v) if !version::is_newer(&u.latest, &v) => Outcome::Success(v),
+                    Some(v) if reached(u, &v) => Outcome::Success(v),
                     Some(v) if v != u.current => Outcome::Unverified(format!("now {v}, expected {}", u.latest)),
                     Some(v) if u.requires_restart => Outcome::Unverified(format!("installed: restart the Mac to finish (still {v} until then)")),
                     Some(v) => Outcome::Unverified(format!("command succeeded but version is still {v}")),
@@ -623,8 +719,11 @@ fn run_group(
                 }
             let rec = &mut recs[k];
             rec.command = cmd.clone();
-            rec.duration = started.elapsed().as_secs_f64();
+            rec.duration = took;
             rec.output_tail = tail.clone();
+            if batch {
+                (rec.shared, rec.batch) = (todo.len(), batch_id.clone());
+            }
             out[k] = Some(finish(hist, events, i, u, rec, o));
         }
     }
@@ -644,13 +743,22 @@ fn explain(r: &RunResult) -> String {
     if needs_password(r) {
         format!("needs administrator password: run `upkeep update` in a terminal ({tail})")
     } else {
-        format!("exit {}: {tail}", r.status)
+        let has = |keys: &[&str]| keys.iter().any(|k| src.contains(k));
+        let cause = if has(&["No space left on device", "ENOSPC"]) {
+            "the disk is full: "
+        } else if has(&["Could not resolve host", "Failed to connect to", "Network is unreachable", "ENOTFOUND", "Temporary failure in name resolution"]) {
+            "no network connection: "
+        } else {
+            ""
+        };
+        format!("{cause}exit {}: {tail}", r.status)
     }
 }
 
-/// Re-run the recorded rollback command and verify the old version is back.
+/// Re-run the recorded rollback command and verify the old version is back. Err = nothing was done.
 pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, interactive: bool, hist: &History, on_line: &(dyn Fn(&str) + Sync)) -> Result<Record, String> {
     let cmd = rec.rollback.clone().ok_or("this operation has no supported rollback")?;
+    let _lock = lock(config::LOCK, LOCK_WAIT)?;
     let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
     config::log(&format!("rollback: {}", cmd.join(" ")));
     let started = Instant::now();
@@ -679,6 +787,8 @@ pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, intera
         operation: "rollback".into(),
         command: cmd,
         duration: started.elapsed().as_secs_f64(),
+        shared: 0,
+        batch: String::new(),
         outcome: o.key().into(),
         detail: Some(o.detail()),
         rollback: None,
@@ -770,6 +880,35 @@ mod tests {
         assert_eq!(ok.rollback.as_ref().unwrap()[0], "fake-down");
         assert!(recs.iter().find(|r| r.name == "bad").unwrap().rollback.is_none());
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn a_second_run_is_refused_while_one_holds_the_lock() {
+        let first = lock("test.lock", Duration::ZERO).unwrap();
+        assert!(lock("test.lock", Duration::from_millis(60)).unwrap_err().contains("Another Upkeep"));
+        drop(first);
+        assert!(lock("test.lock", Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn a_leftover_journal_tells_what_finished() {
+        let c = ctx(MockRunner::new(&[]).on("fake-ver j1", 0, "2.0").on("fake-ver j2", 0, "1.0"));
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
+        let file = "test-journal.json";
+        assert_eq!(read_journal(&c, &providers, file), None, "a clean finish leaves none");
+        write_journal(file, &[step("j1", false), step("j2", false), step("j3", false)]).unwrap();
+        let msg = read_journal(&c, &providers, file).unwrap();
+        assert!(msg.contains("✓ j1 2.0") && msg.contains("✗ j2 1.0") && msg.contains("? j3"), "{msg}");
+        assert_eq!(read_journal(&c, &providers, file), None, "told once");
+    }
+
+    #[test]
+    fn a_target_with_a_lower_number_must_match_exactly() {
+        let mut u = step("openssl@3", false).update;
+        (u.current, u.latest) = ("3.6.4".into(), "3.5.10".into());
+        assert!(!reached(&u, "3.6.4") && reached(&u, "3.5.10"));
+        (u.current, u.latest) = ("1.0".into(), "2.0".into());
+        assert!(!reached(&u, "1.0") && reached(&u, "2.0") && reached(&u, "2.1"));
     }
 
     #[test]
@@ -949,7 +1088,7 @@ mod tests {
                 Event::Phase(g, p) => format!("{p:?} {g:?}"),
                 Event::Line(g, l) => format!("{g:?} {l}"),
                 Event::Current(i) => format!("current {i}"),
-                Event::Bytes(..) => unreachable!(),
+                Event::Bytes(..) | Event::Terminal(..) => unreachable!(),
                 Event::Finished(i, _, r) => format!("finished {i} {}", r.name),
             });
         });
@@ -979,7 +1118,10 @@ mod tests {
         assert_eq!(out[0], Outcome::Success("2.0".into()));
         assert!(matches!(out[1], Outcome::Failed(_)), "{:?}", out[1]);
         assert_eq!(out[2], Outcome::Success("2.0".into()));
-        assert_eq!(h.load().0.len(), 6, "one record per step and run, retries included once");
+        let recs = h.load().0;
+        assert_eq!(recs.len(), 6, "one record per step and run, retries included once");
+        let shared: Vec<_> = recs.iter().rev().map(|r| (r.name.as_str(), r.shared, r.output_tail.len())).collect();
+        assert_eq!(shared, [("a", 3, 3), ("b", 3, 3), ("c", 3, 3), ("a", 3, 0), ("b", 0, 0), ("c", 0, 0)], "retried alone = a record of its own");
         let _ = std::fs::remove_file(p);
     }
 
@@ -1144,8 +1286,10 @@ lz4 1.11.1 -> 1.12.0";
     }
 
     #[test]
-    fn explains_sudo_failures() {
+    fn explains_failures() {
         let r = RunResult { status: 1, err: "sudo: a terminal is required to read the password".into(), ..Default::default() };
         assert!(explain(&r).starts_with("needs administrator password"));
+        let r = RunResult { status: 6, err: "curl: (6) Could not resolve host: x.org".into(), ..Default::default() };
+        assert_eq!(explain(&r), "no network connection: exit 6: curl: (6) Could not resolve host: x.org");
     }
 }

@@ -232,7 +232,7 @@ pub fn history(cfg: Config, args: &Args) -> i32 {
         println!("  operation: {} {} → {}", r.operation, r.from, r.to);
         println!("  command:   {}", r.command.join(" "));
         println!("  outcome:   {} — {}", r.outcome, r.detail.clone().unwrap_or_default());
-        println!("  duration:  {:.1}s", r.duration);
+        println!("  duration:  {}", r.took());
         println!("  rollback:  {}", r.rollback.as_ref().map(|c| c.join(" ")).unwrap_or_else(|| "not supported".into()));
         let prev = history::previous_versions(&recs, &r.provider, &r.name);
         if !prev.is_empty() {
@@ -474,7 +474,15 @@ pub fn update(cfg: Config, args: &Args) -> i32 {
         println!("Nothing left to run: only high-risk updates were chosen. Answer `all` to install them.");
         return 0;
     }
+    let run = match executor::begin(&steps) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} {e}", red("✗"));
+            return 1;
+        }
+    };
     let out = run_in_terminal(&ctx, &reg, &steps);
+    drop(run);
     report(&steps, &out)
 }
 
@@ -497,7 +505,7 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     let events = |e: Event| match e {
         Event::Phase(g, Phase::Installing) if g.len() == 1 => println!("  {} {} {}", lane(&g), cyan("▶"), dim("started")),
         Event::Phase(g, Phase::Installing) => println!("  {} {} {}", lane(&g), cyan("▶"), dim(format!("started: {}", g.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ")))),
-        Event::Phase(..) | Event::Bytes(..) => {}
+        Event::Phase(..) | Event::Bytes(..) | Event::Terminal(..) => {}
         Event::Current(i) => println!("  {} {} {}", lane(&[i]), cyan("▶"), dim("in progress")),
         Event::Line(g, l) => println!("  {} {} {}", lane(&g), dim("│"), dim(l.trim_end())),
         Event::Finished(i, o, _) => {

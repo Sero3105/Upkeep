@@ -103,7 +103,7 @@ enum Msg {
     Health(Box<Report>),
     Exec(ExecEvent),
     ExecDone(Vec<Outcome>),
-    Rollback(Result<Record, String>),
+    Rollback(Result<Box<Record>, String>),
 }
 
 pub struct App {
@@ -322,7 +322,7 @@ impl App {
                     match e {
                         ExecEvent::Phase(g, Phase::Waiting) => x.running.retain(|i| !g.contains(i)),
                         ExecEvent::Phase(g, _) => x.running.extend(g.iter().filter(|&&i| x.outcomes[i].is_none())),
-                        ExecEvent::Current(_) | ExecEvent::Bytes(..) => {}
+                        ExecEvent::Current(_) | ExecEvent::Bytes(..) | ExecEvent::Terminal(..) => {}
                         ExecEvent::Line(g, l) => x.log.push_back((g, l.trim_end().to_string())),
                         ExecEvent::Finished(i, o, _) => {
                             x.running.remove(&i);
@@ -720,7 +720,7 @@ impl App {
         let (ctx, reg, tx) = (self.ctx.clone(), self.reg.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let r = executor::rollback(&ctx, &reg, &rec, false, &History::open(), &|_| {});
-            let _ = tx.send(Msg::Rollback(r));
+            let _ = tx.send(Msg::Rollback(r.map(Box::new)));
         });
     }
 
@@ -801,8 +801,12 @@ impl App {
         }
         let Some(plan) = &self.plan else { return };
         let steps = plan.executable(self.include_high);
+        let run = match executor::begin(&steps) {
+            Ok(r) => r,
+            Err(e) => return self.flash(e),
+        };
         if steps.iter().any(|s| s.update.requires_admin) {
-            return self.run_suspended(steps);
+            return self.run_suspended(steps, run);
         }
         let control = Arc::new(Control::default());
         self.exec = Some(Exec {
@@ -822,17 +826,19 @@ impl App {
                 let _ = tx.send(Msg::Exec(e));
             };
             let out = executor::execute(&ctx, &reg, &steps, false, &control, &History::open(), &ev);
+            drop(run); // before ExecDone: the app may close right after it
             let _ = tx.send(Msg::ExecDone(out));
         });
     }
 
     /// sudo needs the real terminal: leave the TUI, run the plan with normal password prompts, come back.
-    fn run_suspended(&mut self, steps: Vec<Step>) {
+    fn run_suspended(&mut self, steps: Vec<Step>, run: executor::Run) {
         use ratatui::crossterm::{execute, terminal};
         let started = Instant::now();
         ratatui::restore();
         println!("\n◆ Upkeep — {} step(s) need your administrator password: running them here.\n", steps.iter().filter(|s| s.update.requires_admin).count());
         let out = crate::cli::run_in_terminal(&self.ctx, &self.reg, &steps);
+        drop(run);
         crate::cli::report(&steps, &out);
         print!("\nPress Enter to return to Upkeep… ");
         let _ = std::io::Write::flush(&mut std::io::stdout());
