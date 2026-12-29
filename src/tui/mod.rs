@@ -322,7 +322,7 @@ impl App {
                     match e {
                         ExecEvent::Phase(g, Phase::Waiting) => x.running.retain(|i| !g.contains(i)),
                         ExecEvent::Phase(g, _) => x.running.extend(g.iter().filter(|&&i| x.outcomes[i].is_none())),
-                        ExecEvent::Current(_) | ExecEvent::Bytes(..) => {}
+                        ExecEvent::Current(_) | ExecEvent::Bytes(..) | ExecEvent::Terminal(..) => {}
                         ExecEvent::Line(g, l) => x.log.push_back((g, l.trim_end().to_string())),
                         ExecEvent::Finished(i, o, _) => {
                             x.running.remove(&i);

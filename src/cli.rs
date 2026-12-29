@@ -505,7 +505,7 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     let events = |e: Event| match e {
         Event::Phase(g, Phase::Installing) if g.len() == 1 => println!("  {} {} {}", lane(&g), cyan("▶"), dim("started")),
         Event::Phase(g, Phase::Installing) => println!("  {} {} {}", lane(&g), cyan("▶"), dim(format!("started: {}", g.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ")))),
-        Event::Phase(..) | Event::Bytes(..) => {}
+        Event::Phase(..) | Event::Bytes(..) | Event::Terminal(..) => {}
         Event::Current(i) => println!("  {} {} {}", lane(&[i]), cyan("▶"), dim("in progress")),
         Event::Line(g, l) => println!("  {} {} {}", lane(&g), dim("│"), dim(l.trim_end())),
         Event::Finished(i, o, _) => {

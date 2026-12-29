@@ -80,6 +80,9 @@ pub enum Event {
     /// Homebrew seems to be on this step of a shared command now. A hint read from its wording, for
     /// display only: never use it to decide what a line belongs to or how a step went.
     Current(usize),
+    /// The step gets the real terminal (true), where sudo may ask for the password, or gives it back
+    /// (false). Print nothing in between but this step's own output.
+    Terminal(usize, bool),
     /// Bytes downloaded so far and in total, when the command knows them.
     Bytes(usize, u64, Option<u64>),
     /// Final result and its history record (id for `history --show`, command, output, duration).
@@ -652,9 +655,16 @@ fn run_group(
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
         let timeout = ctx.config.command_timeout * todo.len() as u64;
-        let run = |detach_tty| {
+        let run = |detach_tty: bool| {
             let env = tool_env(&steps[group[first]].update.provider, &cmd);
-            ctx.runner.run(&argv, &RunOpts { timeout: Duration::from_secs(timeout), env, on_line: Some(&on_line), cancel: Some(token.clone()), detach_tty, stop: STOP_GENTLY })
+            if !detach_tty {
+                events(Event::Terminal(group[first], true));
+            }
+            let r = ctx.runner.run(&argv, &RunOpts { timeout: Duration::from_secs(timeout), env, on_line: Some(&on_line), cancel: Some(token.clone()), detach_tty, stop: STOP_GENTLY });
+            if !detach_tty {
+                events(Event::Terminal(group[first], false));
+            }
+            r
         };
         // The terminal goes only to a step that needs a password. A process group of its own would not
         // do for the others: a background group that asks for one is suspended (SIGTTIN) and hangs.
@@ -725,7 +735,15 @@ fn explain(r: &RunResult) -> String {
     if needs_password(r) {
         format!("needs administrator password: run `upkeep update` in a terminal ({tail})")
     } else {
-        format!("exit {}: {tail}", r.status)
+        let has = |keys: &[&str]| keys.iter().any(|k| src.contains(k));
+        let cause = if has(&["No space left on device", "ENOSPC"]) {
+            "the disk is full: "
+        } else if has(&["Could not resolve host", "Failed to connect to", "Network is unreachable", "ENOTFOUND", "Temporary failure in name resolution"]) {
+            "no network connection: "
+        } else {
+            ""
+        };
+        format!("{cause}exit {}: {tail}", r.status)
     }
 }
 
@@ -1060,7 +1078,7 @@ mod tests {
                 Event::Phase(g, p) => format!("{p:?} {g:?}"),
                 Event::Line(g, l) => format!("{g:?} {l}"),
                 Event::Current(i) => format!("current {i}"),
-                Event::Bytes(..) => unreachable!(),
+                Event::Bytes(..) | Event::Terminal(..) => unreachable!(),
                 Event::Finished(i, _, r) => format!("finished {i} {}", r.name),
             });
         });
@@ -1255,8 +1273,10 @@ lz4 1.11.1 -> 1.12.0";
     }
 
     #[test]
-    fn explains_sudo_failures() {
+    fn explains_failures() {
         let r = RunResult { status: 1, err: "sudo: a terminal is required to read the password".into(), ..Default::default() };
         assert!(explain(&r).starts_with("needs administrator password"));
+        let r = RunResult { status: 6, err: "curl: (6) Could not resolve host: x.org".into(), ..Default::default() };
+        assert_eq!(explain(&r), "no network connection: exit 6: curl: (6) Could not resolve host: x.org");
     }
 }
