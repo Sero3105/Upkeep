@@ -193,6 +193,9 @@ impl Drop for Run {
 
 /// Call before `execute` and keep the result until it returns. Err = nothing may start; tell the user why.
 pub fn begin(steps: &[Step]) -> Result<Run, String> {
+    if let Some(why) = crate::planner::no_room(steps) {
+        return Err(why);
+    }
     let f = lock(config::LOCK, LOCK_WAIT)?;
     write_journal(config::JOURNAL, steps)?;
     Ok(Run(f))

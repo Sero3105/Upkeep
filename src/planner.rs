@@ -142,6 +142,7 @@ pub fn build(selected: &[Update], all: &[Update], providers: &[Box<dyn Provider>
         }
     }
     conflicts(&mut plan);
+    plan.warnings.extend(free_space().and_then(|free| tight(free, &plan.steps)));
     plan
 }
 
@@ -185,6 +186,52 @@ fn conflicts(plan: &mut Plan) {
         w.push(format!("{} step(s) need your administrator password: Upkeep runs them in the terminal so you can type it (sudo).", plan.admin()));
     }
     plan.warnings.extend(w);
+}
+
+const GB: u64 = 1_000_000_000;
+/// Free space below which nothing starts.
+const RESERVE: u64 = GB;
+
+/// Free bytes on the volume that holds the home, Homebrew and /Applications on a standard Mac.
+/// A low estimate: macOS frees more ("purgeable") when it has to.
+fn free_space() -> Option<u64> {
+    let home = std::ffi::CString::new(std::env::var("HOME").ok()?).ok()?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(home.as_ptr(), &mut s) } == 0).then_some(s.f_bavail as u64 * s.f_frsize)
+}
+
+/// Bytes of a size as providers write it: "6.9 GB", "1031 MB".
+fn bytes(size: &str) -> Option<u64> {
+    let (n, unit) = size.trim().split_once(' ')?;
+    let unit = match unit {
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        _ => return None,
+    };
+    Some((n.parse::<f64>().ok()? * unit) as u64)
+}
+
+/// Known downloads of these steps; most sources don't tell theirs.
+fn downloads(steps: &[Step]) -> u64 {
+    steps.iter().filter_map(|s| bytes(s.update.download_size.as_deref()?)).sum()
+}
+
+/// Why these steps must not start, when they clearly don't fit.
+pub fn no_room(steps: &[Step]) -> Option<String> {
+    no_room_in(free_space()?, steps)
+}
+
+fn no_room_in(free: u64, steps: &[Step]) -> Option<String> {
+    let need = downloads(steps) + RESERVE;
+    (free < need).then(|| format!("Not enough disk space: {:.1} GB free, at least {:.1} GB needed. Free some space, then try again.", free as f64 / 1e9, need as f64 / 1e9))
+}
+
+/// Tight, but macOS may still make room: only a warning. Counts a download, its unpacked copy and
+/// 3 GB for the unknown ones (Docker, the largest app measured, takes 2.7 GB).
+fn tight(free: u64, steps: &[Step]) -> Option<String> {
+    let need = 2 * downloads(steps) + 3 * GB;
+    (!steps.is_empty() && free < need).then(|| format!("Low disk space: {:.1} GB free, installing all this may need {:.1} GB.", free as f64 / 1e9, need as f64 / 1e9))
 }
 
 #[cfg(test)]
@@ -246,6 +293,20 @@ mod tests {
         assert_eq!(plan.stages(), 2);
         let both = build(&[all[0].clone(), all[1].clone()], &all, &registry());
         assert!(both.steps.iter().all(|s| s.linked_by.is_none()), "user-selected deps are not 'linked'");
+    }
+
+    #[test]
+    fn disk_space_is_checked_with_known_sizes_and_a_reserve() {
+        let mut mac = up("softwareupdate", "macOS 27.1", "27.0", "27.1");
+        let step = |u: &Update| Step { update: u.clone(), risk: Risk::Low, reasons: vec![], linked_by: None, stage: 0 };
+        let small = [step(&mac)];
+        mac.download_size = Some("6.9 GB".into());
+        let big = [step(&mac)];
+        assert!(no_room_in(2 * GB, &small).is_none() && no_room_in(GB / 2, &small).is_some());
+        assert!(no_room_in(5 * GB, &big).unwrap().contains("7.9 GB needed"));
+        assert!(tight(10 * GB, &big).is_some() && tight(20 * GB, &big).is_none() && tight(2 * GB, &small).is_some());
+        assert_eq!((bytes("1031 MB"), bytes("?")), (Some(1_031_000_000), None));
+        assert!(free_space().is_some());
     }
 
     #[test]
