@@ -139,6 +139,22 @@ pub fn load_cached() -> Option<Snapshot> {
     serde_json::from_str(&std::fs::read_to_string(config::path(config::SNAPSHOT)).ok()?).ok()
 }
 
+/// Take updates that are installed now out of the list.
+pub fn drop_done(snap: &mut Snapshot, done: &[&Update]) {
+    snap.updates.retain(|u| !done.iter().any(|d| d.id() == u.id() && d.latest == u.latest));
+}
+
+/// The same in the saved scan, so the next launch doesn't offer them again.
+pub fn drop_done_saved(done: &[&Update]) {
+    if let Some(mut s) = load_cached() {
+        let n = s.updates.len();
+        drop_done(&mut s, done);
+        if s.updates.len() != n {
+            save(&s);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

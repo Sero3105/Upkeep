@@ -250,6 +250,14 @@ impl App {
         self.exec.as_ref().is_some_and(|e| !e.done) || self.rollback_busy
     }
 
+    /// The list on screen stops offering what the run just installed.
+    fn drop_done(&mut self) {
+        let Some(x) = &self.exec else { return };
+        let done: Vec<&Update> = x.steps.iter().zip(&x.outcomes).filter(|(_, o)| o.as_ref().is_some_and(Outcome::done)).map(|(s, _)| &s.update).collect();
+        engine::drop_done(&mut self.snap, &done);
+        self.clamp_updates();
+    }
+
     /// Quit was asked and nothing is being installed or undone any more.
     fn may_exit(&self) -> bool {
         self.quit && !self.busy()
@@ -334,6 +342,7 @@ impl App {
                         x.done = true;
                         x.elapsed = x.started.elapsed();
                     }
+                    self.drop_done();
                     self.hist = History::open().load().0;
                     self.flash("All done. Press enter to check again.");
                 }
@@ -843,6 +852,7 @@ impl App {
             elapsed: started.elapsed(),
             state: ListState::default().with_selected(Some(0)),
         });
+        self.drop_done();
         self.hist = History::open().load().0;
         self.flash("All done. Press enter to check again.");
     }
@@ -1033,6 +1043,7 @@ mod tests {
         app.start_exec();
         assert!(app.exec.is_none(), "not while a scan is running");
         app.scanning = false;
+        engine::save(&app.snap);
         app.start_exec();
         let drain_until = |app: &mut App, ok: &dyn Fn(&App) -> bool| {
             let t = Instant::now();
@@ -1049,6 +1060,9 @@ mod tests {
         drain_until(&mut app, &App::may_exit);
         assert_eq!(app.exec.as_ref().unwrap().outcomes[0], Some(Outcome::Success("2.103.3".into())), "verified");
         assert!(app.hist.iter().any(|r| r.name == "gh" && r.outcome == "success"), "recorded");
+        for s in [app.snap.clone(), engine::load_cached().unwrap()] {
+            assert_eq!(s.updates.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["openjdk", "macOS 27.2"], "only what was installed leaves the list");
+        }
     }
 
     #[test]

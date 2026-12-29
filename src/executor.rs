@@ -45,6 +45,10 @@ impl Outcome {
             Outcome::NotRun => "not-run",
         }
     }
+    /// The target version is installed: there is nothing left to offer.
+    pub fn done(&self) -> bool {
+        matches!(self, Outcome::Success(_) | Outcome::AlreadyCurrent(_))
+    }
     pub fn detail(&self) -> String {
         match self {
             Outcome::Success(v) => format!("now {v}"),
@@ -358,7 +362,10 @@ pub fn execute(
     });
     // A cached scan of a provider we just changed things with would show stale updates.
     crate::engine::forget(&steps.iter().map(|s| s.update.provider.as_str()).collect::<Vec<_>>());
-    outcomes.into_inner().unwrap()
+    let outcomes = outcomes.into_inner().unwrap();
+    let done: Vec<&Update> = steps.iter().zip(&outcomes).filter(|(_, o)| o.done()).map(|(s, _)| &s.update).collect();
+    crate::engine::drop_done_saved(&done);
+    outcomes
 }
 
 /// Download ahead of the install. Errors are only noted: the install downloads by itself.
