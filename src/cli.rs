@@ -2,7 +2,7 @@
 
 use crate::config::{self, Config};
 use crate::engine::{self, ScanEvent};
-use crate::executor::{self, Control, Event, Outcome};
+use crate::executor::{self, Control, Event, Outcome, Phase};
 use crate::health;
 use crate::history::{self, History};
 use crate::model::*;
@@ -488,15 +488,18 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     let n = steps.len();
     // Parallel steps interleave: every line carries its step's name in a fixed-width column.
     // Name column, then one marker column (▶ │ ✓ ✗), then text: every kind of line starts its text at the same column.
-    let w = width(names.iter().map(String::as_str), 22);
-    let lane = |i: usize| paint(LANES[i % LANES.len()], pad(&names[i], w));
+    let w = width(names.iter().map(String::as_str).chain(["homebrew ×00"]), 22);
+    let lane = |g: &[usize]| paint(LANES[g[0] % LANES.len()], pad(&executor::label(steps, g), w));
     let done = std::sync::atomic::AtomicUsize::new(0);
     let events = |e: Event| match e {
-        Event::Started(i) => println!("  {} {} {}", lane(i), cyan("▶"), dim("started")),
-        Event::Line(i, l) => println!("  {} {} {}", lane(i), dim("│"), dim(l.trim_end())),
+        Event::Phase(g, Phase::Installing) if g.len() == 1 => println!("  {} {} {}", lane(&g), cyan("▶"), dim("started")),
+        Event::Phase(g, Phase::Installing) => println!("  {} {} {}", lane(&g), cyan("▶"), dim(format!("started: {}", g.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ")))),
+        Event::Phase(..) => {}
+        Event::Current(i) => println!("  {} {} {}", lane(&[i]), cyan("▶"), dim("in progress")),
+        Event::Line(g, l) => println!("  {} {} {}", lane(&g), dim("│"), dim(l.trim_end())),
         Event::Finished(i, o) => {
             let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            println!("  {} {} {}  {}", lane(i), icon(&o), bold(o.detail()), dim(format!("{k}/{n} done")));
+            println!("  {} {} {}  {}", lane(&[i]), icon(&o), bold(o.detail()), dim(format!("{k}/{n} done")));
         }
     };
     let out = executor::execute(ctx, reg, steps, true, &Control::default(), &History::open(), &events);

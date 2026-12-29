@@ -15,7 +15,7 @@ use crate::shell::{CancelToken, Ctx, RunOpts, RunResult};
 use crate::version;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Set by the CLI's SIGINT handler.
@@ -54,10 +54,48 @@ impl Outcome {
     }
 }
 
+/// Indices of the steps one command works for: several when they share a `brew upgrade`.
+pub type Group = Arc<[usize]>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Waiting,
+    Downloading,
+    Installing,
+    Verifying,
+}
+
 pub enum Event {
-    Started(usize),
-    Line(usize, String),
+    /// These steps entered a phase. A step may go back to Waiting: downloaded ahead of its turn, or
+    /// to be retried alone. Once Finished, a late Phase of a step means nothing.
+    Phase(Group, Phase),
+    /// Output of a command. It belongs to all its steps: which package it is about is not known.
+    Line(Group, String),
+    /// Homebrew seems to be on this step of a shared command now. A hint read from its wording, for
+    /// display only: never use it to decide what a line belongs to or how a step went.
+    Current(usize),
+    /// Final result, from the version read again.
     Finished(usize, Outcome),
+}
+
+/// `__app-install` prints this and a phase name ("downloading", …) when it moves on: the line becomes a Phase event.
+pub const PHASE_MARK: &str = "::phase ";
+
+fn marked_phase(line: &str) -> Option<Phase> {
+    match line.strip_prefix(PHASE_MARK)?.trim() {
+        "downloading" => Some(Phase::Downloading),
+        "installing" => Some(Phase::Installing),
+        "verifying" => Some(Phase::Verifying),
+        _ => None,
+    }
+}
+
+/// Who a line belongs to: the step's name, or "homebrew ×12" for a shared command.
+pub fn label(steps: &[Step], g: &[usize]) -> String {
+    match g {
+        [i] => steps[*i].update.name.clone(),
+        _ => format!("{} ×{}", g.first().map_or("", |&i| &steps[i].update.provider), g.len()),
+    }
 }
 
 #[derive(Default)]
@@ -193,6 +231,7 @@ pub fn execute(
         ..Default::default()
     });
     let cv = Condvar::new();
+    (0..n).for_each(|i| events(Event::Phase([i].into(), Phase::Waiting)));
     let solo = |i: usize| interactive && steps[i].update.requires_admin;
 
     // Next step allowed to start now, in plan order.
@@ -300,6 +339,7 @@ fn fetch(ctx: &Ctx, step: &Step, i: usize, control: &Control, events: &(dyn Fn(E
     let token = CancelToken::default();
     control.fetching.lock().unwrap().insert(i, token.clone());
     let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
+    events(Event::Phase([i].into(), Phase::Downloading));
     let r = ctx.runner.run(
         &argv,
         &RunOpts { timeout: Duration::from_secs(ctx.config.command_timeout), env: tool_env(&step.update.provider, cmd), cancel: Some(token), ..Default::default() },
@@ -308,11 +348,12 @@ fn fetch(ctx: &Ctx, step: &Step, i: usize, control: &Control, events: &(dyn Fn(E
     if r.cancelled {
         return;
     }
+    events(Event::Phase([i].into(), Phase::Waiting));
     if r.ok() {
-        events(Event::Line(i, "downloaded ahead of install".into()));
+        events(Event::Line([i].into(), "downloaded ahead of install".into()));
     } else {
         config::log(&format!("prefetch failed: {}: {}", cmd.join(" "), explain(&r)));
-        events(Event::Line(i, "download ahead failed; the install will download it".into()));
+        events(Event::Line([i].into(), "download ahead failed; the install will download it".into()));
     }
 }
 
@@ -354,7 +395,8 @@ fn batch_key(u: &Update) -> Option<String> {
     ok.then(|| c[..c.len() - 1].join(" "))
 }
 
-/// The package a line of shared brew output moves on to; None = still the previous one.
+/// The package a line of shared brew output seems to move on to; None = still the previous one.
+/// A guess from brew's wording, good for `Event::Current` only.
 /// The last name counts (`Upgrading node dependency: simdjson`), the longest if two start together.
 fn subject(line: &str, names: &[&str]) -> Option<usize> {
     let line = line.trim();
@@ -432,10 +474,6 @@ fn run_group(
         } else if u.command.is_none() {
             Some(Outcome::Skipped("no command: manual update".into()))
         } else {
-            // In a shared command a step starts when brew gets to it, see `on_line`.
-            if group.len() == 1 {
-                events(Event::Started(i));
-            }
             // Already done (e.g. pulled in by an earlier dependency upgrade, or a previous interrupted run).
             installed(i).filter(|v| !version::is_newer(&u.latest, v)).map(Outcome::AlreadyCurrent)
         };
@@ -458,17 +496,19 @@ fn run_group(
         });
         let tail = Mutex::new(VecDeque::new());
         let brew = cmd.first().is_some_and(|c| c == "brew");
-        let live = Mutex::new((0, false, HashSet::new()));
+        let owner: Group = todo.iter().map(|&k| group[k]).collect();
+        let live = Mutex::new((None, false));
         let on_line = |l: &str| {
-            let (cur, quiet, started) = &mut *live.lock().unwrap();
-            if let Some(k) = subject(l, &names).filter(|_| group.len() > 1) {
-                *cur = k;
-                if started.insert(k) {
-                    events(Event::Started(group[todo[k]]));
-                }
+            if let Some(p) = marked_phase(l) {
+                return events(Event::Phase(owner.clone(), p));
+            }
+            let (cur, quiet) = &mut *live.lock().unwrap();
+            if let Some(k) = subject(l, &names).filter(|k| batch && *cur != Some(*k)) {
+                *cur = Some(k);
+                events(Event::Current(owner[k]));
             }
             if !noise(l, quiet, brew) {
-                events(Event::Line(group[todo[*cur]], l.to_string()));
+                events(Event::Line(owner.clone(), l.to_string()));
             }
             let mut t = tail.lock().unwrap();
             t.push_back(l.to_string());
@@ -477,6 +517,7 @@ fn run_group(
             }
         };
         config::log(&format!("run: {}", cmd.join(" ")));
+        events(Event::Phase(owner.clone(), Phase::Installing));
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
         let timeout = ctx.config.command_timeout * todo.len() as u64;
@@ -487,6 +528,7 @@ fn run_group(
         todo.iter().for_each(|&k| {
             control.running.lock().unwrap().remove(&group[k]);
         });
+        events(Event::Phase(owner.clone(), Phase::Verifying));
         let tail: Vec<String> = tail.into_inner().unwrap().into();
         for &k in &todo {
             let i = group[k];
@@ -495,7 +537,8 @@ fn run_group(
             let updated = v.clone().filter(|v| !version::is_newer(&u.latest, v));
             let o = if batch && updated.is_none() && !(r.cancelled && control.skipped(i)) {
                 // The shared command failed, was stopped for another step, or left this one behind.
-                events(Event::Line(i, "not updated by the shared command: retrying on its own".into()));
+                events(Event::Phase([i].into(), Phase::Waiting));
+                events(Event::Line([i].into(), "not updated by the shared command: retrying on its own".into()));
                 out[k] = Some(run_group(ctx, providers, steps, &[i], interactive, control, hist, events).remove(0));
                 continue;
             } else if batch && let Some(v) = updated {
@@ -836,18 +879,28 @@ mod tests {
         let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
         let steps = vec![brew("a"), brew("b"), brew("c")];
         let (h, p) = hist();
-        let m = std::sync::Arc::new(MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "==> Upgrading b\n==> Pouring b--2.0.tar.gz").on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0").on("fake-ver b", 0, "1.0").on("fake-ver b", 0, "2.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"));
+        let m = std::sync::Arc::new(MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "Running preinstall\n==> Upgrading b\n==> Pouring b--2.0.tar.gz").on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0").on("fake-ver b", 0, "1.0").on("fake-ver b", 0, "2.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"));
         let mut c = ctx(MockRunner::new(&[]));
         c.runner = m.clone();
-        let lines = Mutex::new(vec![]);
+        let seen = Mutex::new(vec![]);
         let out = execute(&c, &providers, &steps, false, &Control::default(), &h, &|e| {
-            if let Event::Line(i, l) = e {
-                lines.lock().unwrap().push((i, l));
-            }
+            seen.lock().unwrap().push(match e {
+                Event::Phase(g, p) => format!("{p:?} {g:?}"),
+                Event::Line(g, l) => format!("{g:?} {l}"),
+                Event::Current(i) => format!("current {i}"),
+                Event::Finished(i, _) => format!("finished {i}"),
+            });
         });
         assert!(out.iter().all(|o| matches!(o, Outcome::Success(v) if v == "2.0")), "{out:?}");
         assert_eq!(m.calls.lock().unwrap().iter().filter(|k| k.starts_with("brew")).count(), 1, "one brew call for three formulae");
-        assert_eq!(lines.into_inner().unwrap(), vec![(1, "==> Pouring b--2.0.tar.gz".to_string())], "shared output goes to the step it names");
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen[..3], ["Waiting [0]", "Waiting [1]", "Waiting [2]"]);
+        assert_eq!(
+            seen[3..],
+            ["Installing [0, 1, 2]", "[0, 1, 2] Running preinstall", "current 1", "[0, 1, 2] ==> Pouring b--2.0.tar.gz", "Verifying [0, 1, 2]", "finished 0", "finished 1", "finished 2"],
+            "a line of a shared command belongs to all its steps; the package is a hint of its own"
+        );
+        assert_eq!((label(&steps, &[1]), label(&steps, &[0, 1, 2])), ("b".into(), "fake ×3".into()));
 
         // Shared command fails: a got updated anyway, b and c are retried alone with their own result.
         let m = std::sync::Arc::new(
@@ -883,7 +936,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_output_goes_to_the_package_brew_is_working_on() {
+    fn hints_which_package_brew_is_working_on() {
         // Shortened from a real Homebrew 7 run.
         let out = "==> Fetching downloads for: lz4, mysql@8.4 and node
 ==> Would upgrade 3 requested outdated packages
@@ -939,6 +992,7 @@ lz4 1.11.1 -> 1.12.0";
         let mut quiet = false;
         assert!(noise("==> Fetching stats from homebrew/cask", &mut quiet, false));
         assert!(!noise("Verified: 3.1.6, notarized", &mut quiet, false));
+        assert_eq!((marked_phase("::phase downloading"), marked_phase("downloading")), (Some(Phase::Downloading), None));
     }
 
     #[test]

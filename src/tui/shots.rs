@@ -250,7 +250,7 @@ impl App {
             steps,
             outcomes,
             running: [3].into(),
-            log: log.iter().map(|&(i, s)| (i, s.to_string())).collect(),
+            log: log.iter().map(|&(i, s)| ([i].into(), s.to_string())).collect(),
             control: Arc::new(Control::default()),
             done: false,
             started: Instant::now() - Duration::from_secs(47),

@@ -6,7 +6,7 @@ mod view;
 
 use crate::config::{self, Config};
 use crate::engine::{self, ScanEvent};
-use crate::executor::{self, Control, Event as ExecEvent, Outcome};
+use crate::executor::{self, Control, Event as ExecEvent, Group, Outcome, Phase};
 use crate::health::{self, Report};
 use crate::history::{History, Record};
 use crate::model::*;
@@ -88,8 +88,8 @@ pub struct Exec {
     pub steps: Vec<Step>,
     pub outcomes: Vec<Option<Outcome>>,
     pub running: HashSet<usize>,
-    /// (step index, text); a finished step's line starts with "■ ".
-    pub log: VecDeque<(usize, String)>,
+    /// (steps the line belongs to, text); a finished step's line starts with "■ ".
+    pub log: VecDeque<(Group, String)>,
     pub control: Arc<Control>,
     pub done: bool,
     pub started: Instant,
@@ -292,13 +292,13 @@ impl App {
                 Msg::Exec(e) => {
                     let Some(x) = self.exec.as_mut() else { continue };
                     match e {
-                        ExecEvent::Started(i) => {
-                            x.running.insert(i);
-                        }
-                        ExecEvent::Line(i, l) => x.log.push_back((i, l.trim_end().to_string())),
+                        ExecEvent::Phase(g, Phase::Waiting) => x.running.retain(|i| !g.contains(i)),
+                        ExecEvent::Phase(g, _) => x.running.extend(g.iter().filter(|&&i| x.outcomes[i].is_none())),
+                        ExecEvent::Current(_) => {}
+                        ExecEvent::Line(g, l) => x.log.push_back((g, l.trim_end().to_string())),
                         ExecEvent::Finished(i, o) => {
                             x.running.remove(&i);
-                            x.log.push_back((i, format!("■ {}", o.detail())));
+                            x.log.push_back(([i].into(), format!("■ {}", o.detail())));
                             x.outcomes[i] = Some(o);
                         }
                     }
@@ -808,7 +808,7 @@ impl App {
         let _ = terminal::enable_raw_mode();
         let _ = execute!(std::io::stdout(), terminal::EnterAlternateScreen);
         self.redraw = true;
-        let log = out.iter().enumerate().map(|(i, o)| (i, format!("■ {}", o.detail()))).collect();
+        let log = out.iter().enumerate().map(|(i, o)| ([i].into(), format!("■ {}", o.detail()))).collect();
         self.exec = Some(Exec {
             outcomes: out.into_iter().map(Some).collect(),
             steps,

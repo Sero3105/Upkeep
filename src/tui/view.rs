@@ -652,10 +652,10 @@ fn exec_view(f: &mut Frame, area: Rect, app: &mut App) {
         .log
         .iter()
         .skip(x.log.len().saturating_sub(h))
-        .map(|(i, l)| {
-            let name = fg(format!("{:<w$.w$} ", x.steps[*i].update.name), LANES[i % LANES.len()]);
+        .map(|(g, l)| {
+            let name = fg(format!("{:<w$.w$} ", crate::executor::label(&x.steps, g)), LANES[g[0] % LANES.len()]);
             match l.strip_prefix("■ ") {
-                Some(done) => Line::from(vec![name, outcome_icon(x.outcomes[*i].as_ref(), false, 0), Span::raw(" "), bold(done.to_string())]),
+                Some(done) => Line::from(vec![name, outcome_icon(x.outcomes[g[0]].as_ref(), false, 0), Span::raw(" "), bold(done.to_string())]),
                 None => Line::from(vec![name, dim("│ "), Span::raw(l.clone())]),
             }
         })
