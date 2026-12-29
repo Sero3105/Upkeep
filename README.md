@@ -93,7 +93,8 @@ and every command available as plain CLI with `--json` output.
 | npm · pnpm (global) | `outdated --json` | ✅ | ✅ |
 | pip | `pip list --outdated` (Homebrew Python included, rated MED) | ✅ | ✅ |
 | uv tools | `uv tool list --outdated` | ✅ | ✅ |
-| cargo-installed crates | crates.io API | ✅ | ✅ |
+| pipx applications | `pipx list --outdated` | ✅ | — |
+| cargo-installed crates | crates.io index | ✅ | ✅ |
 | RubyGems · Composer (global) | `gem outdated` · `composer global outdated` | ✅ | ✅ |
 | Rust toolchains | `rustup check` | ✅ | — |
 | Runtimes: Java, Python, Node, Go, Ruby, PHP, .NET… | Homebrew Cellar, `java_home`, pyenv, nvm, fnm, Volta, rbenv, SDKMAN, uv | inventory³ | — |
@@ -258,7 +259,7 @@ Measured on Apple Silicon, scanning a real developer machine (126 installed item
 | Binary size | 1.3 MB (arm64, stripped, LTO) |
 | Runtime dependencies | none (links only `libSystem`) |
 | Peak memory of Upkeep | ~7 MB |
-| Full scan | ~4–5 s, bounded by `brew` and `softwareupdate` |
+| Full scan | ~4–5 s, bounded by `brew update` and `softwareupdate`; ~0.6 s when both ran recently (15 min and 1 h). Microsoft AutoUpdate adds ~11 s, once an hour |
 
 ## Development
 
