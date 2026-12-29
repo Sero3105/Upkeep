@@ -303,9 +303,11 @@ impl Staged {
     }
 }
 
-/// Fixed place per app for the download, so the next run cleans up after an interrupted one.
+/// Fixed place per app for the download, so an interrupted one can continue.
 struct Work {
     dir: PathBuf,
+    /// Leave the download for the next try.
+    keep: bool,
 }
 
 impl Work {
@@ -315,7 +317,7 @@ impl Work {
         if !dir.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() }) {
             return Err(format!("{} is not a folder of yours", dir.display()));
         }
-        let w = Work { dir };
+        let w = Work { dir, keep: false };
         w.clear();
         std::fs::create_dir_all(w.dir.join("unpacked")).map_err(|e| e.to_string())?;
         Ok(w)
@@ -335,8 +337,74 @@ impl Work {
 impl Drop for Work {
     fn drop(&mut self) {
         self.clear();
-        let _ = remove(&self.dir, false);
+        if !self.keep {
+            let _ = remove(&self.dir, false);
+        }
     }
+}
+
+/// What identifies the file a server sent (strong ETag, else its date), from the last response.
+fn validator(headers: &str) -> Option<String> {
+    let (mut sent, mut etag, mut date) = (false, None, None);
+    for l in headers.lines() {
+        if l.starts_with("HTTP/") {
+            (sent, etag, date) = (matches!(l.split(' ').nth(1), Some("200" | "206")), None, None);
+        } else if let Some((k, v)) = l.split_once(':') {
+            match k.to_ascii_lowercase().as_str() {
+                "etag" if !v.trim().starts_with("W/") => etag = Some(v.trim().to_string()),
+                "last-modified" => date = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    etag.or(date).filter(|_| sent)
+}
+
+/// Fetch `url` into `file`, continuing what an earlier try left there if the server still has the
+/// same file. Slow is fine, stalled is not: there is no limit on the total time.
+fn download(url: &str, file: &Path) -> Result<(), String> {
+    let (origin, tag, headers) = (file.with_extension("url"), file.with_extension("tag"), file.with_extension("headers"));
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let forget = || [file, &tag, &headers].iter().for_each(|p| drop(std::fs::remove_file(p)));
+    if read(&origin) != url {
+        forget();
+        std::fs::write(&origin, url).map_err(|e| e.to_string())?;
+    }
+    let proto = if cfg!(test) { "=http" } else { "=https" }; // Tests use a local server without TLS.
+    let mut error = String::new();
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        if let Some(t) = validator(&read(&headers)) {
+            let _ = std::fs::write(&tag, t);
+        }
+        let same = read(&tag);
+        if same.is_empty() {
+            forget();
+        }
+        let partial = file.metadata().is_ok_and(|m| m.len() > 0);
+        let mut c = Command::new("curl");
+        c.args(["-fL", "--proto", proto, "-sS", "--connect-timeout", "30", "--speed-limit", "1000", "--speed-time", "60", "-C", "-", "-D"]).arg(&headers).arg("-o").arg(file);
+        if partial {
+            c.args(["-H", &format!("If-Range: {same}")]);
+        }
+        let out = c.arg(url).stdin(Stdio::null()).output().map_err(|e| format!("curl: {e}"))?;
+        error = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let refused = error.contains("error: 4") && !error.contains("error: 429") && !error.contains("error: 408");
+        match out.status.code() {
+            Some(0) => return Ok(()),
+            Some(23) => {
+                forget(); // Can't write, most likely a full disk: don't keep it full.
+                break;
+            }
+            Some(22) if refused && !partial => break,
+            Some(22) if refused => forget(),
+            Some(33 | 36) => forget(), // The file changed, or the server can't continue it.
+            _ => {}
+        }
+    }
+    Err(format!("download failed: {error}"))
 }
 
 /// `source`: an https URL (vendor feed) or `cask:<token>` (vendor download fetched by Homebrew,
@@ -362,7 +430,7 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         closed(app)?;
     }
 
-    let tmp = Work::open(app)?;
+    let mut tmp = Work::open(app)?;
     let file = match source.strip_prefix("cask:") {
         Some(token) => {
             println!("Fetching cask {token} with Homebrew");
@@ -375,8 +443,9 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         None => {
             let f = tmp.dir.join("download");
             println!("Downloading {source}");
-            let proto = if cfg!(test) { "=http" } else { "=https" }; // Tests use a local server without TLS.
-            run(&["curl", "-fL", "--proto", proto, "--retry", "2", "--max-time", "1800", "-sS", "-o", &f.to_string_lossy(), source])?;
+            tmp.keep = true;
+            download(source, &f)?;
+            tmp.keep = false;
             f
         }
     };
@@ -424,7 +493,10 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
     // Previous version → backup (copy, so a failure below never leaves the app missing).
     let backup = backup_path(&app.to_string_lossy(), &old.0);
     save_backup(app, &backup, &id)?;
-    staged.swap()?;
+    if let Err(e) = staged.swap() {
+        tmp.keep = true; // Verified: if the app was just reopened, the next try needs no download.
+        return Err(e);
+    }
     prune_backups(app, &backup, &id);
     println!("Installed {}; previous version kept at {}", ver.0, backup.display());
     Ok(ver.0)
@@ -627,9 +699,11 @@ mod tests {
         let (t, app, _) = setup("test.image", "2.0");
         let dmg = t.0.join("new.dmg");
         run(&["hdiutil", "create", "-quiet", "-srcfolder", &t.0.join("new").to_string_lossy(), &dmg.to_string_lossy()]).unwrap();
-        let work = Work::open(&app).unwrap().dir.clone();
-        let mnt = work.join("mnt");
-        std::fs::create_dir_all(&work).unwrap();
+        let mut w = Work::open(&app).unwrap();
+        w.keep = true;
+        let mnt = w.dir.join("mnt");
+        let work = w.dir.clone();
+        drop(w);
         run(&["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", &mnt.to_string_lossy(), &dmg.to_string_lossy()]).unwrap();
         let (url, _) = serve(std::fs::read(&dmg).unwrap(), "\"a\"", 0);
         let s = Signer { new_team: "TEAM1", ..Default::default() };
@@ -711,6 +785,32 @@ mod tests {
         remove(&old, false).unwrap();
         bundle(&new.join("Foo.app"), "test.foo", "2.0", "2");
         assert!(recover(&dirs, false)[0].contains("missing") && new.exists() && !app.exists());
+    }
+
+    #[test]
+    fn download_continues_after_a_drop_and_restarts_when_the_file_changed() {
+        let t = tmp();
+        let f = t.0.join("download");
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, seen) = serve(body.clone(), "\"a\"", 1);
+        download(&url, &f).unwrap();
+        assert!(std::fs::read(&f).unwrap() == body);
+        let reqs = seen.lock().unwrap().clone();
+        assert!(reqs.len() == 2 && reqs[1].contains("Range: bytes=100000-") && reqs[1].contains("If-Range: \"a\""), "{reqs:?}");
+
+        // Left by an earlier run, but the server has another file now.
+        std::fs::write(&f, &body[..5000]).unwrap();
+        std::fs::write(f.with_extension("tag"), "\"old\"").unwrap();
+        std::fs::remove_file(f.with_extension("headers")).unwrap();
+        download(&url, &f).unwrap();
+        assert!(std::fs::read(&f).unwrap() == body);
+    }
+
+    #[test]
+    fn validator_reads_the_last_real_answer() {
+        assert_eq!(validator("HTTP/2 302\r\netag: \"r\"\r\n\r\nHTTP/2 200\r\nETag: \"f\"\r\nlast-modified: D\r\n").as_deref(), Some("\"f\""));
+        assert_eq!(validator("HTTP/1.1 206 Partial\r\nETag: W/\"weak\"\r\nLast-Modified: Tue, 1 Dec\r\n").as_deref(), Some("Tue, 1 Dec"));
+        assert_eq!(validator("HTTP/1.1 503 Busy\r\nETag: \"error page\"\r\n"), None);
     }
 
     #[test]
