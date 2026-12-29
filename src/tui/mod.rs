@@ -6,7 +6,7 @@ mod view;
 
 use crate::config::{self, Config};
 use crate::engine::{self, ScanEvent};
-use crate::executor::{self, Control, Event as ExecEvent, Group, Outcome, Phase};
+use crate::executor::{self, Control, Event as ExecEvent, Group, Outcome, Phase, Skip};
 use crate::health::{self, Report};
 use crate::history::{History, Record};
 use crate::model::*;
@@ -503,7 +503,7 @@ impl App {
             Modal::Abort => {
                 if let Some(x) = &self.exec {
                     x.control.abort();
-                    self.flash("Stopping after the current step…");
+                    self.flash("Stopping: the running steps finish, nothing new starts.");
                 }
             }
             Modal::Exclude(id) => {
@@ -712,9 +712,13 @@ impl App {
                 KeyCode::Char('s') if !x.done => {
                     if let Some(i) = x.state.selected()
                         && x.outcomes[i].is_none() {
-                            x.control.skip(i);
+                            let did = match x.control.skip(i) {
+                                Skip::Skipped => "will be skipped.",
+                                Skip::Stopping => "stopping it. It gets up to a minute to end cleanly.",
+                                Skip::TooLate => "too late to skip, it is being installed together with others.",
+                            };
                             let name = x.steps[i].update.name.clone();
-                            self.flash(format!("{name}: will be skipped / stopped."));
+                            self.flash(format!("{name}: {did}"));
                         }
                 }
                 KeyCode::Char('x') if !x.done => self.modal = Some(Modal::Abort),

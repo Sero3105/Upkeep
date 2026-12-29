@@ -418,6 +418,9 @@ pub fn parse_selection(s: &str, n: usize) -> Result<Vec<usize>, String> {
 
 extern "C" fn on_sigint(_: libc::c_int) {
     executor::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let msg = b"\r\nStopping: the running steps finish, nothing new starts.\r\n";
+    // SAFETY: write is async-signal-safe.
+    unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
 }
 
 pub fn update(cfg: Config, args: &Args) -> i32 {
@@ -481,7 +484,7 @@ pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::S
     executor::INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
     unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
     if steps.iter().any(|s| s.update.requires_admin) {
-        println!("{}", yellow("Some steps use sudo: type your password when asked."));
+        println!("{}", yellow("Some steps use sudo: type your password when asked. Ctrl-C stops those at once."));
     }
     println!("{}", dim(format!("Up to {} updates at once (downloads start early). Ctrl-C stops after the running steps.", executor::job_limit(&ctx.config, 0))));
     let names: Vec<String> = steps.iter().map(|s| s.update.name.clone()).collect();

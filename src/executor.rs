@@ -3,7 +3,8 @@
 //! job limit derived from CPU cores and current load. Steps that share a tool (brew, npm, pip…)
 //! never overlap, because those tools lock or corrupt shared state; their downloads (`prefetch`)
 //! run ahead in parallel instead, so the serialized part is mostly unpacking. Admin steps in a
-//! terminal run alone so the `sudo` prompt is readable. Every result is verified by re-reading
+//! terminal run alone so the `sudo` prompt is readable; every other step gets no terminal, so
+//! Ctrl-C reaches only Upkeep and the step really finishes. Every result is verified by re-reading
 //! the installed version: an exit code 0 alone is never reported as "updated".
 
 use crate::config;
@@ -98,11 +99,23 @@ pub fn label(steps: &[Step], g: &[usize]) -> String {
     }
 }
 
+/// What `Control::skip` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// Not started yet: it never will.
+    Skipped,
+    /// It was running on its own: it is being stopped.
+    Stopping,
+    /// It shares a running command with other steps, or already ended: nothing was done.
+    TooLate,
+}
+
 #[derive(Default)]
 pub struct Control {
     abort: AtomicBool,
     skip: Mutex<HashSet<usize>>,
-    running: Mutex<HashMap<usize, CancelToken>>,
+    /// Steps whose command was started; None = `Skip::TooLate`.
+    running: Mutex<HashMap<usize, Option<CancelToken>>>,
     fetching: Mutex<HashMap<usize, CancelToken>>,
 }
 
@@ -115,15 +128,21 @@ impl Control {
     pub fn aborted(&self) -> bool {
         self.abort.load(Ordering::SeqCst) || INTERRUPTED.load(Ordering::SeqCst)
     }
-    /// Skip a pending step, or stop it if it is running.
-    pub fn skip(&self, i: usize) {
+    pub fn skip(&self, i: usize) -> Skip {
+        let running = self.running.lock().unwrap();
+        let done = match running.get(&i) {
+            Some(None) => return Skip::TooLate,
+            Some(Some(t)) => {
+                t.cancel();
+                Skip::Stopping
+            }
+            None => Skip::Skipped,
+        };
         self.skip.lock().unwrap().insert(i);
-        if let Some(t) = self.running.lock().unwrap().get(&i) {
-            t.cancel();
-        }
         if let Some(t) = self.fetching.lock().unwrap().get(&i) {
             t.cancel();
         }
+        done
     }
     fn skipped(&self, i: usize) -> bool {
         self.skip.lock().unwrap().contains(&i)
@@ -266,6 +285,9 @@ pub fn execute(
             let group = {
                 let mut s = st.lock().unwrap();
                 loop {
+                    if control.aborted() {
+                        control.abort(); // Ctrl-C only sets a flag: drop the downloads ahead too
+                    }
                     if control.aborted() || !s.pending.contains(&true) {
                         cv.notify_all();
                         return;
@@ -305,9 +327,7 @@ pub fn execute(
     let next_fetch = AtomicUsize::new(0);
     let fetcher = || {
         while let Some(&i) = prefetch.get(next_fetch.fetch_add(1, Ordering::SeqCst)) {
-            if !control.aborted() && !control.skipped(i) {
-                fetch(ctx, &steps[i], i, control, events);
-            }
+            fetch(ctx, &steps[i], i, control, events);
             st.lock().unwrap().fetched[i] = true;
             cv.notify_all();
         }
@@ -337,7 +357,14 @@ pub fn execute(
 fn fetch(ctx: &Ctx, step: &Step, i: usize, control: &Control, events: &(dyn Fn(Event) + Sync)) {
     let Some(cmd) = &step.update.prefetch else { return };
     let token = CancelToken::default();
-    control.fetching.lock().unwrap().insert(i, token.clone());
+    {
+        // `abort` and `skip` set their flag before they take this lock: neither can miss the token.
+        let mut fetching = control.fetching.lock().unwrap();
+        if control.aborted() || control.skipped(i) {
+            return;
+        }
+        fetching.insert(i, token.clone());
+    }
     let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
     events(Event::Phase([i].into(), Phase::Downloading));
     let r = ctx.runner.run(
@@ -481,7 +508,19 @@ fn run_group(
             out[k] = Some(finish(hist, events, i, u, &mut recs[k], o));
         }
     }
-    let todo: Vec<usize> = (0..group.len()).filter(|&k| out[k].is_none()).collect();
+    let token = CancelToken::default();
+    // Claimed under the lock `skip` takes: a skip comes before this, or is told what it can still do.
+    let todo: Vec<usize> = {
+        let mut running = control.running.lock().unwrap();
+        let todo: Vec<usize> = (0..group.len()).filter(|&k| out[k].is_none() && !control.skipped(group[k])).collect();
+        running.extend(todo.iter().map(|&k| (group[k], (todo.len() == 1).then(|| token.clone()))));
+        todo
+    };
+    for k in 0..group.len() {
+        if out[k].is_none() && !todo.contains(&k) {
+            out[k] = Some(finish(hist, events, group[k], &steps[group[k]].update, &mut recs[k], Outcome::Skipped("skipped by user".into())));
+        }
+    }
     if let Some(&first) = todo.first() {
         let batch = todo.len() > 1;
         let mut cmd = steps[group[first]].update.command.clone().unwrap_or_default();
@@ -490,10 +529,6 @@ fn run_group(
             cmd.extend(todo.iter().map(|&k| steps[group[k]].update.name.clone()));
         }
         let names: Vec<&str> = todo.iter().map(|&k| steps[group[k]].update.name.as_str()).collect();
-        let token = CancelToken::default();
-        todo.iter().for_each(|&k| {
-            control.running.lock().unwrap().insert(group[k], token.clone());
-        });
         let tail = Mutex::new(VecDeque::new());
         let brew = cmd.first().is_some_and(|c| c == "brew");
         let owner: Group = todo.iter().map(|&k| group[k]).collect();
@@ -521,13 +556,19 @@ fn run_group(
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
         let timeout = ctx.config.command_timeout * todo.len() as u64;
-        let r = ctx.runner.run(
-            &argv,
-            &RunOpts { timeout: Duration::from_secs(timeout), env: tool_env(&steps[group[first]].update.provider, &cmd), on_line: Some(&on_line), cancel: Some(token), detach_tty: !interactive, stop: STOP_GENTLY },
-        );
-        todo.iter().for_each(|&k| {
-            control.running.lock().unwrap().remove(&group[k]);
-        });
+        let run = |detach_tty| {
+            let env = tool_env(&steps[group[first]].update.provider, &cmd);
+            ctx.runner.run(&argv, &RunOpts { timeout: Duration::from_secs(timeout), env, on_line: Some(&on_line), cancel: Some(token.clone()), detach_tty, stop: STOP_GENTLY })
+        };
+        // The terminal goes only to a step that needs a password. A process group of its own would not
+        // do for the others: a background group that asks for one is suspended (SIGTTIN) and hangs.
+        let terminal = interactive && steps[group[first]].update.requires_admin;
+        let mut r = run(!terminal);
+        if interactive && !terminal && !batch && !r.ok() && needs_password(&r) && !r.cancelled && !control.aborted() {
+            events(Event::Line(owner.clone(), "needs your password: trying again in the terminal".into()));
+            r = run(false);
+        }
+        control.running.lock().unwrap().extend(todo.iter().map(|&k| (group[k], None)));
         events(Event::Phase(owner.clone(), Phase::Verifying));
         let tail: Vec<String> = tail.into_inner().unwrap().into();
         for &k in &todo {
@@ -535,13 +576,13 @@ fn run_group(
             let u = &steps[i].update;
             let v = installed(i);
             let updated = v.clone().filter(|v| !version::is_newer(&u.latest, v));
-            let o = if batch && updated.is_none() && !(r.cancelled && control.skipped(i)) {
-                // The shared command failed, was stopped for another step, or left this one behind.
+            let o = if batch && updated.is_none() && !control.aborted() {
+                // The shared command failed, or left this one behind.
                 events(Event::Phase([i].into(), Phase::Waiting));
                 events(Event::Line([i].into(), "not updated by the shared command: retrying on its own".into()));
                 out[k] = Some(run_group(ctx, providers, steps, &[i], interactive, control, hist, events).remove(0));
                 continue;
-            } else if batch && let Some(v) = updated {
+            } else if (batch || r.cancelled) && let Some(v) = updated {
                 Outcome::Success(v)
             } else if r.cancelled {
                 Outcome::Skipped("stopped by user".into())
@@ -575,12 +616,17 @@ fn run_group(
     out.into_iter().map(|o| o.unwrap_or(Outcome::NotRun)).collect()
 }
 
+/// sudo wanted a password and had no terminal to read it from.
+fn needs_password(r: &RunResult) -> bool {
+    let src = if r.err.trim().is_empty() { &r.out } else { &r.err };
+    ["a terminal is required", "password is required", "sudo:"].iter().any(|k| src.contains(k))
+}
+
 fn explain(r: &RunResult) -> String {
     let src = if r.err.trim().is_empty() { &r.out } else { &r.err };
     let lines: Vec<&str> = src.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
-    let admin = ["a terminal is required", "password is required", "sudo:"].iter().any(|k| src.contains(k));
-    if admin {
+    if needs_password(r) {
         format!("needs administrator password: run `upkeep update` in a terminal ({tail})")
     } else {
         format!("exit {}: {tail}", r.status)
@@ -919,6 +965,77 @@ mod tests {
         assert_eq!(out[2], Outcome::Success("2.0".into()));
         assert_eq!(h.load().0.len(), 6, "one record per step and run, retries included once");
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn skip_never_stops_a_shared_command() {
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
+        // d waits for c, so it is still pending while the other three share a command.
+        let mut steps = vec![brew("a"), brew("b"), brew("c"), step("d", false)];
+        steps[3].update.command = Some(vec!["brew".into(), "other".into(), "d".into()]);
+        let m = MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "go");
+        let m = ["a", "b", "c", "d"].iter().fold(m, |m, n| m.on(&format!("fake-ver {n}"), 0, "1.0").on(&format!("fake-ver {n}"), 0, "2.0"));
+        let m = Arc::new(m);
+        let mut c = ctx(MockRunner::new(&[]));
+        c.runner = m.clone();
+        let (h, p) = hist();
+        let (ctl, said) = (Control::default(), Mutex::new(vec![]));
+        let out = execute(&c, &providers, &steps, false, &ctl, &h, &|e| {
+            if let Event::Line(_, l) = e && l == "go" {
+                said.lock().unwrap().extend([ctl.skip(1), ctl.skip(3)]);
+            }
+        });
+        assert_eq!(said.into_inner().unwrap(), [Skip::TooLate, Skip::Skipped]);
+        assert!(out[..3].iter().all(|o| matches!(o, Outcome::Success(_))), "{out:?}");
+        assert_eq!(out[3], Outcome::Skipped("skipped by user".into()));
+        assert_eq!(m.calls.lock().unwrap().iter().filter(|k| k.starts_with("brew")).count(), 1, "nothing stopped, nothing retried");
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn ctrl_c_and_skip_stop_a_real_command_as_promised() {
+        // Real `sh` processes; versions come from the mock. A step prints "go" when it is running.
+        struct Real(MockRunner, Mutex<Vec<bool>>);
+        impl crate::shell::Runner for Real {
+            fn run(&self, argv: &[&str], o: &RunOpts) -> RunResult {
+                if argv[0] != "sh" {
+                    return self.0.run(argv, o);
+                }
+                self.1.lock().unwrap().push(o.detach_tty);
+                crate::shell::SystemRunner::new().run(argv, &RunOpts { detach_tty: true, timeout: o.timeout, on_line: o.on_line, cancel: o.cancel.clone(), stop: o.stop, ..Default::default() })
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
+        let run = |script: &str, ctl: &Control, on_go: &(dyn Fn() + Sync)| {
+            let vers = MockRunner::new(&[]).on("fake-ver x", 0, "1.0");
+            let real = Arc::new(Real(vers, Mutex::default()));
+            let mut c = ctx(MockRunner::new(&[]));
+            c.runner = real.clone();
+            let mut s = step("x", false);
+            s.update.command = Some(vec!["sh".into(), "-c".into(), script.into()]);
+            let (h, p) = hist();
+            let out = execute(&c, &providers, &[s], true, ctl, &h, &|e| {
+                if let Event::Line(_, l) = e && l == "go" {
+                    on_go();
+                }
+            });
+            let recs = h.load().0;
+            let _ = std::fs::remove_file(p);
+            assert_eq!(recs.len(), 1, "always recorded");
+            (out[0].clone(), recs[0].output_tail.join("|"), real.1.lock().unwrap().clone())
+        };
+        let ctl = Control::default();
+        let (_, tail, detached) = run("echo go; sleep 0.4; echo end", &ctl, &|| ctl.abort());
+        assert_eq!((tail.as_str(), detached), ("go|end", vec![true]), "a stop lets the running step end; it has no terminal Ctrl-C could reach it through");
+        let ctl = Control::default();
+        let (o, tail, _) = run("trap 'echo cleaned; exit 130' INT; echo go; while :; do sleep 0.05; done", &ctl, &|| assert_eq!(ctl.skip(0), Skip::Stopping));
+        assert_eq!(o, Outcome::Skipped("stopped by user".into()));
+        assert!(tail.starts_with("go|Stopping") && tail.ends_with("cleaned"), "{tail}");
+        let (_, _, detached) = run("echo 'sudo: a terminal is required to read the password' >&2; exit 1", &Control::default(), &|| {});
+        assert_eq!(detached, [true, false], "an unexpected password: once more, with the terminal");
     }
 
     #[test]
