@@ -13,6 +13,13 @@ pub enum Risk {
     High,
 }
 
+/// Whether to mark it before the user chose anything: it installs unattended and is unlikely to break
+/// something. Asking for a password or a restart is a cost, not a risk, but nobody should run into it unasked.
+#[allow(dead_code)] // the UI in progress uses it
+pub fn default_selected(u: &Update) -> bool {
+    u.support == Support::Supported && !u.requires_admin && !u.requires_restart && assess(u).0 != Risk::High
+}
+
 /// Risk level and the reasons behind it.
 pub fn assess(u: &Update) -> (Risk, Vec<String>) {
     let mut risk = Risk::Low;
@@ -24,12 +31,6 @@ pub fn assess(u: &Update) -> (Risk, Vec<String>) {
     let b = bump(&u.current, &u.latest);
     if crate::version::is_newer(&u.current, &u.latest) {
         raise(Risk::Medium, format!("target {} is older than installed {}: downgrade", u.latest, u.current), &mut risk);
-    }
-    if u.requires_admin {
-        raise(Risk::High, "needs administrator privileges".into(), &mut risk);
-    }
-    if u.requires_restart {
-        raise(Risk::High, "requires a restart".into(), &mut risk);
     }
     match b {
         Bump::Major | Bump::Minor if u.is_runtime => raise(Risk::High, format!("language runtime {} → {}: projects may break", u.current, u.latest), &mut risk),
@@ -215,10 +216,10 @@ mod tests {
         py.is_runtime = true;
         assert_eq!(assess(&py).0, Risk::High);
         let mut admin = up("homebrew", "zoom", "6.0", "6.0.1");
+        assert!(default_selected(&admin) && !default_selected(&py));
         admin.requires_admin = true;
-        let (r, why) = assess(&admin);
-        assert_eq!(r, Risk::High);
-        assert!(why[0].contains("administrator"));
+        assert_eq!(assess(&admin).0, Risk::Low, "a password is a cost, not a risk");
+        assert!(!default_selected(&admin), "but never marked for the user");
         let mut shared = up("homebrew", "glib", "2.88.3", "2.88.4");
         shared.dependents = (0..6).map(|i| format!("d{i}")).collect();
         assert_eq!(assess(&shared).0, Risk::Medium);

@@ -188,7 +188,8 @@ flowchart LR
    - Steps that share a tool (`brew`, `npm`, `pip`…) never overlap: those tools lock or
      share state. Steps needing your password run alone, so the `sudo` prompt stays readable.
 4. **Risk.**
-   - **High:** needs admin, needs a restart, or a minor/major jump of a language runtime.
+   - **High:** a minor/major jump of a language runtime. Needing your password or a restart is
+     shown on its own: it is a cost, not a risk.
    - **Medium:** major version, 5 or more installed dependents, deprecated, a downgrade
      offered by the source, or versions that can't be compared.
    - **Low:** everything else.
