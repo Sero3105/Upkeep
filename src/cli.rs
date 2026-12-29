@@ -474,7 +474,15 @@ pub fn update(cfg: Config, args: &Args) -> i32 {
         println!("Nothing left to run: only high-risk updates were chosen. Answer `all` to install them.");
         return 0;
     }
+    let run = match executor::begin(&steps) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("{} {e}", red("✗"));
+            return 1;
+        }
+    };
     let out = run_in_terminal(&ctx, &reg, &steps);
+    drop(run);
     report(&steps, &out)
 }
 

@@ -14,6 +14,7 @@ mod tui;
 mod version;
 
 use model::Category;
+use std::io::IsTerminal;
 
 pub struct Args {
     pub cmd: String,
@@ -156,6 +157,14 @@ fn main() {
     }
     if !matches!(args.cmd.as_str(), "doctor" | "self-update") {
         selfupdate::auto(&cfg);
+        if let Some(msg) = executor::recover(&shell::Ctx::system(cfg.clone()), &providers::registry()) {
+            eprintln!("{msg}\n");
+            // The TUI covers the screen: let it be read first.
+            if args.cmd.is_empty() && std::io::stdin().is_terminal() {
+                eprint!("Press Enter to open Upkeep… ");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+        }
     }
     let code = match args.cmd.as_str() {
         "" => tui::run(cfg),

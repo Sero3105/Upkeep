@@ -22,6 +22,10 @@ pub const CONFIG: &str = "config.json";
 pub const HISTORY: &str = "history.jsonl";
 pub const SNAPSHOT: &str = "last-scan.json";
 pub const SLOW_CACHE: &str = "slow-scan.json";
+/// Locked while something is being installed or undone.
+pub const LOCK: &str = "run.lock";
+/// Updates of the run in progress: left behind only by a crash.
+pub const JOURNAL: &str = "run.json";
 pub const LOG: &str = "upkeep.log";
 pub const SOURCE: &str = "source-dir";
 
