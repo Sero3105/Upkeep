@@ -3,12 +3,13 @@
 //! re-executes the same command. Toggle: Settings → "Auto-update Upkeep".
 
 use crate::config::{self, Config};
+use crate::shell::{RunOpts, Runner, SystemRunner};
 use serde::{Deserialize, Serialize};
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const STATE: &str = "self-update.json";
 
@@ -53,14 +54,18 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+fn fetch(runner: &dyn Runner, dir: &Path, timeout: Duration) -> bool {
+    runner.run(&["git", "-C", &dir.to_string_lossy(), "fetch", "--quiet"], &RunOpts { timeout, ..Default::default() }).ok()
+}
+
 /// Commits on the upstream branch not yet pulled (0 without a remote).
 fn behind(dir: &Path, state: &mut State) -> u32 {
     if git(dir, &["rev-parse", "--abbrev-ref", "@{u}"]).is_none() {
         return 0;
     }
     if config::now().saturating_sub(state.last_fetch) > 6 * 3600 {
-        // shortcut: no timeout on fetch; git's own network timeouts apply. Fine for an interactive launch.
-        let _ = git(dir, &["fetch", "--quiet"]);
+        // The app opens after this: a dead network must not hold it up.
+        let _ = fetch(&SystemRunner::new(), dir, Duration::from_secs(15));
         state.last_fetch = config::now();
     }
     git(dir, &["rev-list", "--count", "HEAD..@{u}"]).and_then(|n| n.parse().ok()).unwrap_or(0)
@@ -118,6 +123,20 @@ pub fn auto(cfg: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fetch_that_hangs_is_given_up() {
+        let d = std::env::temp_dir().join(format!("upkeep-fetch-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(git(&d, &["init", "--quiet"]).is_some());
+        // A remote that never answers.
+        git(&d, &["config", "protocol.ext.allow", "always"]).unwrap();
+        git(&d, &["remote", "add", "origin", "ext::sleep 30"]).unwrap();
+        let t = std::time::Instant::now();
+        assert!(!fetch(&SystemRunner::new(), &d, Duration::from_millis(500)));
+        assert!(t.elapsed() >= Duration::from_millis(500) && t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     #[test]
     fn newest_source_sees_nested_rs_files_only() {
