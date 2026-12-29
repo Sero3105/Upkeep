@@ -11,6 +11,7 @@ mod providers;
 mod selfupdate;
 mod shell;
 mod tui;
+mod ui;
 mod version;
 
 use model::Category;
@@ -28,6 +29,8 @@ pub struct Args {
     pub rollback: Option<String>,
     pub limit: usize,
     pub no_refresh: bool,
+    pub plain: bool,
+    pub fresh: bool,
 }
 
 const HELP: &str = "\
@@ -41,13 +44,13 @@ USAGE
   upkeep [COMMAND] [OPTIONS]
 
 COMMANDS
-  (none)        Open the interactive TUI
-  check         Scan the system and list available updates
-  update        Interactive update: choose, review the plan, confirm, run
-  plan          Build an update plan without running it
+  (none)        Open the app
+  check         Check for updates and list them
+  update        Choose updates from a list, confirm, install
+  plan          Show what an update would do, without doing it
   list          List installed software and versions
-  health        Run System Health diagnostics
-  history       Show update history (also: --show ID, --rollback ID)
+  health        Look for problems with this Mac's software
+  history       What was installed (also: --show ID, --rollback ID to undo)
   doctor        Check Upkeep's own installation
   self-update   Rebuild and reinstall Upkeep from its source directory
 
@@ -57,6 +60,8 @@ OPTIONS
   -o, --only LIST       Only these package names (update / plan)
       --json            Machine-readable output (check, list, health, plan, history)
       --no-refresh      Skip `brew update` index refresh for this run
+      --fresh           Ask every source again, even those checked a moment ago
+      --plain           update: one line per event instead of a live display
       --failed          history: only failed operations
   -s, --search TEXT     history: filter by name
   -n, --limit N         history: number of records (default 20)
@@ -82,6 +87,8 @@ fn parse_args() -> Result<Args, String> {
         rollback: None,
         limit: 20,
         no_refresh: false,
+        plain: false,
+        fresh: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -103,6 +110,8 @@ fn parse_args() -> Result<Args, String> {
             "--all" => a.all = true,
             "--failed" => a.failed = true,
             "--no-refresh" => a.no_refresh = true,
+            "--plain" => a.plain = true,
+            "--fresh" => a.fresh = true,
             s if s.starts_with('-') => return Err(format!("unknown option `{s}` (see --help)")),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => return Err(format!("unexpected argument `{s}`")),

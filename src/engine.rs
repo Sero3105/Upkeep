@@ -138,6 +138,10 @@ pub fn merge(snap: &mut Snapshot, cfg: &config::Config) {
     let before = snap.updates.len();
     snap.updates.retain(|u| !cfg.is_excluded(&u.id(), &u.name));
     snap.excluded = before - snap.updates.len();
+    sort(snap);
+}
+
+pub fn sort(snap: &mut Snapshot) {
     snap.updates.sort_by(|a, b| a.category.cmp(&b.category).then(a.name.to_lowercase().cmp(&b.name.to_lowercase())));
 }
 

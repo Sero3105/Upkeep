@@ -14,7 +14,6 @@ pub enum Risk {
 }
 
 /// Whether to mark it before the user chose anything: a routine update that installs unattended. Asking for a password or a restart is a cost, not a risk, but nobody should run into it unasked.
-#[allow(dead_code)] // the UI in progress uses it
 pub fn default_selected(u: &Update) -> bool {
     u.support == Support::Supported && !u.requires_admin && !u.requires_restart && assess(u).0 == Risk::Low
 }

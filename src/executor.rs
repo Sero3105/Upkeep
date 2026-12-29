@@ -70,7 +70,6 @@ pub enum Phase {
     Verifying,
 }
 
-#[allow(dead_code)] // the UI in progress reads every field
 pub enum Event {
     /// These steps entered a phase. A step may go back to Waiting: downloaded ahead of its turn, or
     /// to be retried alone. Once Finished, a late Phase of a step means nothing.
@@ -755,7 +754,8 @@ fn needs_password(r: &RunResult) -> bool {
 
 fn explain(r: &RunResult) -> String {
     let src = if r.err.trim().is_empty() { &r.out } else { &r.err };
-    let lines: Vec<&str> = src.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    // Progress lines of `__app-install` are for Upkeep, never for the user.
+    let lines: Vec<&str> = src.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("::phase ") && !l.starts_with("::bytes ")).collect();
     let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
     if needs_password(r) {
         format!("needs administrator password: run `upkeep update` in a terminal ({tail})")
@@ -1352,5 +1352,7 @@ lz4 1.11.1 -> 1.12.0";
         assert!(explain(&r).starts_with("needs administrator password"));
         let r = RunResult { status: 6, err: "curl: (6) Could not resolve host: x.org".into(), ..Default::default() };
         assert_eq!(explain(&r), "no network connection: exit 6: curl: (6) Could not resolve host: x.org");
+        let r = RunResult { status: 1, out: "wrong signature\n::phase verifying\n::bytes 5 10\n".into(), ..Default::default() };
+        assert_eq!(explain(&r), "exit 1: wrong signature", "progress lines are not for the user");
     }
 }
