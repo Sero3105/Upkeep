@@ -1,3 +1,4 @@
+use super::macos::last_line;
 use super::{Provider, argv};
 use crate::model::*;
 use crate::shell::Ctx;
@@ -35,6 +36,10 @@ impl Provider for Pip {
         let r = ctx.run(&["python3", "-m", "pip", "list", "--outdated", "--format=json", "--disable-pip-version-check"], 180);
         if !r.ok() {
             return Err(format!("pip list failed: {}", r.err.lines().last().unwrap_or("")));
+        }
+        // pip exits 0 with `[]` when the index does not answer.
+        if ["Retry(total=0", "Could not fetch URL"].iter().any(|k| r.err.contains(k)) {
+            res.warnings.push("the package index did not answer: some updates may be missing".into());
         }
         let managed = ctx.out(&["python3", "-c", MANAGED_CHECK], 20).is_some_and(|o| o.trim() == "True");
         let v: Value = serde_json::from_str(&r.out).map_err(|e| format!("pip: bad JSON: {e}"))?;
@@ -185,6 +190,82 @@ pub fn parse_uv(text: &str) -> Vec<Update> {
         .collect()
 }
 
+/// Applications installed with `pipx`, each in its own environment.
+pub struct Pipx;
+
+impl Provider for Pipx {
+    fn id(&self) -> &'static str {
+        "pipx"
+    }
+    fn name(&self) -> &'static str {
+        "pipx"
+    }
+    fn category(&self) -> Category {
+        Category::Packages
+    }
+    fn after(&self) -> &'static [&'static str] {
+        &["homebrew"]
+    }
+    fn available(&self, ctx: &Ctx) -> bool {
+        ctx.has("pipx")
+    }
+
+    fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
+        let mut res = ScanResult::default();
+        for (name, version) in pipx_list(ctx).ok_or("pipx list failed")? {
+            res.installed.push(Installed { name, version, category: Category::Packages, provider: "pipx".into(), source: "pipx".into(), ..Default::default() });
+        }
+        if res.installed.is_empty() {
+            return Ok(res);
+        }
+        let r = ctx.run(&["pipx", "list", "--outdated", "--json"], 180);
+        let v: Value = serde_json::from_str(&r.out).unwrap_or(Value::Null);
+        // An old pipx rejects `--outdated`.
+        let Some(packages) = v["data"]["packages"].as_array() else {
+            res.warnings.push(format!("pipx list --outdated failed (pipx too old?): {}", last_line(&r.err)));
+            return Ok(res);
+        };
+        for e in v["errors"].as_array().into_iter().flatten() {
+            let env = e["environment"].as_str().unwrap_or("pipx");
+            res.warnings.push(format!("{env} could not be checked: {}", e["message"].as_str().unwrap_or("").lines().find_map(|l| l.strip_prefix("stderr: ")).unwrap_or("unknown error")));
+        }
+        res.updates = packages.iter().filter_map(parse_pipx).collect();
+        Ok(res)
+    }
+
+    fn installed_version(&self, ctx: &Ctx, name: &str) -> Option<String> {
+        pipx_list(ctx)?.into_iter().find(|(n, _)| n == name).map(|(_, v)| v)
+    }
+}
+
+/// `pipx list --short`: "markitdown 0.1.5" per line.
+fn pipx_list(ctx: &Ctx) -> Option<Vec<(String, String)>> {
+    let out = ctx.out(&["pipx", "list", "--short"], 60)?;
+    Some(out.lines().filter_map(|l| l.trim().split_once(' ')).map(|(n, v)| (n.to_string(), v.to_string())).collect())
+}
+
+fn parse_pipx(p: &Value) -> Option<Update> {
+    let name = p["environment"].as_str()?;
+    let pinned = p["pinned"] == true;
+    Some(Update {
+        name: name.into(),
+        provider: "pipx".into(),
+        category: Category::Packages,
+        current: p["version"].as_str()?.into(),
+        latest: p["latest_version"].as_str()?.into(),
+        source: "pipx".into(),
+        support: if pinned { Support::Manual } else { Support::Supported },
+        command: if pinned { None } else { argv(&["pipx", "upgrade", name]) },
+        hint: Some(if pinned {
+            format!("Pinned on purpose. To update: `pipx unpin {name} && pipx upgrade {name}`.")
+        } else {
+            "No automatic undo: reinstalling an old version makes pipx stay on it.".into()
+        }),
+        notes: if pinned { vec!["pinned".into()] } else { vec![] },
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +285,42 @@ mod tests {
         c.env.insert("VIRTUAL_ENV".into(), "/proj/.venv".into());
         let r = Pip.scan(&c).unwrap();
         assert!(r.updates.is_empty() && r.warnings[0].contains("never modifies"));
+    }
+
+    #[test]
+    fn pip_offline_is_not_up_to_date() {
+        struct Offline;
+        impl crate::shell::Runner for Offline {
+            fn run(&self, _: &[&str], _: &crate::shell::RunOpts) -> crate::shell::RunResult {
+                crate::shell::RunResult { out: "[]\n".into(), err: "WARNING: Retrying (Retry(total=0, connect=None)) after connection broken by 'X': /simple/pip/\n".into(), ..Default::default() }
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut c = ctx(MockRunner::new(&[]));
+        c.runner = std::sync::Arc::new(Offline);
+        assert_eq!(Pip.scan(&c).unwrap().warnings.len(), 1);
+    }
+
+    #[test]
+    fn pipx_updates_failures_and_old_versions() {
+        let scan = |short: &str, status, out: &str| Pipx.scan(&ctx(MockRunner::new(&["pipx"]).on("pipx list --short", 0, short).on("pipx list --outdated --json", status, out))).unwrap();
+        let ok = r#"{"data": {"packages": [
+            {"environment": "markitdown", "injected": false, "latest_version": "0.1.10", "package": "markitdown", "pinned": false, "version": "0.1.5"},
+            {"environment": "black", "injected": false, "latest_version": "26.1", "package": "black", "pinned": true, "version": "25.1"}],
+            "packages_checked": 2, "skipped": []}, "errors": []}"#;
+        let r = scan("markitdown 0.1.5\nblack 25.1\n", 0, ok);
+        assert_eq!((r.installed.len(), r.updates.len(), r.warnings.len()), (2, 2, 0));
+        assert_eq!(r.updates[0].command.as_ref().unwrap().join(" "), "pipx upgrade markitdown");
+        assert!(r.updates[1].support == Support::Manual && r.updates[1].command.is_none());
+
+        let r = scan("", 1, "");
+        assert!(r.updates.is_empty() && r.warnings.is_empty(), "no packages: nothing to ask");
+        let r = scan("markitdown 0.1.5\n", 2, "");
+        assert!(r.installed.len() == 1 && r.warnings[0].contains("too old"), "no --outdated option");
+        let offline = r#"{"data": {"packages": []}, "errors": [{"code": "x", "environment": "markitdown", "message": "Package backend exited with code 2.\nstderr: error: Request failed after 3 retries\n"}]}"#;
+        assert_eq!(scan("markitdown 0.1.5\n", 1, offline).warnings, ["markitdown could not be checked: error: Request failed after 3 retries"]);
     }
 
     #[test]

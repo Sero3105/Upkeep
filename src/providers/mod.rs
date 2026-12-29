@@ -55,6 +55,7 @@ pub fn registry() -> Vec<Box<dyn Provider>> {
         Box::new(node::Pnpm),
         Box::new(python::Pip),
         Box::new(python::Uv),
+        Box::new(python::Pipx),
         Box::new(misc::Rustup),
         Box::new(misc::Cargo),
         Box::new(misc::Gem),
