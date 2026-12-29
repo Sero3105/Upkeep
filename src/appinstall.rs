@@ -6,6 +6,7 @@
 
 use crate::config;
 use crate::version;
+use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -33,6 +34,22 @@ fn run_maybe_sudo(args: &[&str], needs_root: bool) -> Result<String, String> {
 fn plist(app: &Path, key: &str) -> Option<String> {
     let s = crate::providers::plist_strings(&crate::shell::Ctx::system(Default::default()), &app.join("Contents/Info.plist").to_string_lossy(), &[key]);
     s.into_iter().next().flatten()
+}
+
+fn versions(app: &Path) -> (String, String) {
+    (plist(app, "CFBundleShortVersionString").unwrap_or_default(), plist(app, "CFBundleVersion").unwrap_or_default())
+}
+
+/// The version people see decides; the build number settles a tie, or a version that isn't
+/// plain numbers ("1.0-beta2"). Build first would refuse 2.0 (build 5) over 1.9 (build 1234),
+/// and accept the way back.
+fn newer(new: &(String, String), old: &(String, String)) -> bool {
+    let plain = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let builds = !new.1.is_empty() && !old.1.is_empty();
+    match version::compare(&new.0, &old.0) {
+        o if o != Ordering::Equal && (!builds || plain(&new.0) && plain(&old.0)) => o == Ordering::Greater,
+        _ => builds && version::is_newer(&new.1, &old.1),
+    }
 }
 
 fn team_id(app: &Path) -> Option<String> {
@@ -104,8 +121,7 @@ pub fn install(app: &str, source: &str, check_only: bool) -> Result<String, Stri
         return Err("refusing non-HTTPS download".into());
     }
     let id = plist(app, "CFBundleIdentifier").ok_or("installed app has no bundle id")?;
-    let old_ver = plist(app, "CFBundleShortVersionString").unwrap_or_default();
-    let old_build = plist(app, "CFBundleVersion").unwrap_or_default();
+    let old = versions(app);
     let old_team = team_id(app).ok_or("installed app is not signed by a developer: refusing to replace it automatically")?;
 
     // Before the download: finding out after fetching gigabytes wastes the wait.
@@ -162,18 +178,17 @@ pub fn install(app: &str, source: &str, check_only: bool) -> Result<String, Stri
         return Err(format!("Team ID mismatch: installed app signed by {old_team}, download by {new_team}. Not installing."));
     }
     run(&["spctl", "--assess", "--type", "execute", &new.to_string_lossy()]).map_err(|e| format!("Gatekeeper rejected the download: {e}"))?;
-    let new_ver = plist(&new, "CFBundleShortVersionString").unwrap_or_default();
-    let new_build = plist(&new, "CFBundleVersion").unwrap_or_default();
-    let newer = if old_build.is_empty() || new_build.is_empty() { version::is_newer(&new_ver, &old_ver) } else { version::is_newer(&new_build, &old_build) };
-    if !newer {
-        return Err(format!("download is not newer ({new_ver} vs installed {old_ver})"));
+    let ver = versions(&new);
+    if !newer(&ver, &old) {
+        return Err(format!("download is not newer ({} build {} vs installed {} build {})", ver.0, ver.1, old.0, old.1));
     }
+    let new_ver = ver.0;
     println!("Verified: {new_ver}, Team ID {new_team}, notarized");
     if check_only {
         return Ok(format!("ready to install {new_ver}"));
     }
 
-    let backup = backup_path(&app.to_string_lossy(), &old_ver);
+    let backup = backup_path(&app.to_string_lossy(), &old.0);
     if let Some(dir) = backup.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -239,6 +254,17 @@ mod tests {
         assert!(install("/nonexistent.app", "http://x/y.zip", true).unwrap_err().contains("HTTPS"));
         assert!(!install("/nonexistent.app", "cask:foo", true).unwrap_err().contains("HTTPS"));
         assert!(install("/nonexistent.app", "https://x/y.zip", true).is_err());
+    }
+
+    #[test]
+    fn newer_versions() {
+        let n = |a: (&str, &str), b: (&str, &str)| newer(&(a.0.into(), a.1.into()), &(b.0.into(), b.1.into()));
+        assert!(n(("1.0", "101"), ("1.0", "100")) && !n(("1.0", "100"), ("1.0", "100")) && !n(("1.0", "99"), ("1.0", "100")));
+        // Another build scheme: the visible version decides, both ways.
+        assert!(n(("2.0", "5"), ("1.9", "1234")) && !n(("1.9", "1234"), ("2.0", "5")));
+        // Not plain numbers: the build decides.
+        assert!(n(("1.0", "105"), ("1.0-beta2", "100")) && !n(("1.0-beta2", "100"), ("1.0", "105")));
+        assert!(n(("1.1", ""), ("1.0", "7")) && !n(("1.0", ""), ("1.0", "7")));
     }
 
     #[test]
