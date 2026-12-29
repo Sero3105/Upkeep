@@ -307,7 +307,8 @@ fn dependencies(providers: &[Box<dyn Provider>], steps: &[Step]) -> Vec<Vec<usiz
                     if t.provider == u.provider {
                         t.is_self_update || u.dependencies.contains(&t.name)
                     } else {
-                        pre.contains(t.provider.as_str())
+                        // npm, pip… need Homebrew's runtimes and libraries, never its apps.
+                        pre.contains(t.provider.as_str()) && t.source != "Homebrew cask"
                     }
                 })
                 .collect()
@@ -507,10 +508,10 @@ fn noise(l: &str, quiet: &mut bool, brew: bool) -> bool {
     *quiet || l.starts_with("Removing: ")
 }
 
-/// Keep Homebrew from refreshing its index (or printing hints) on every command.
+/// Keep Homebrew from refreshing its index, printing hints or asking: the user already confirmed here.
 fn tool_env(provider: &str, cmd: &[String]) -> Vec<(&'static str, &'static str)> {
     if provider == "homebrew" || cmd.first().is_some_and(|c| c == "brew") {
-        vec![("HOMEBREW_NO_AUTO_UPDATE", "1"), ("HOMEBREW_NO_ENV_HINTS", "1")]
+        vec![("HOMEBREW_NO_AUTO_UPDATE", "1"), ("HOMEBREW_NO_ENV_HINTS", "1"), ("HOMEBREW_NO_ASK", "1")]
     } else {
         vec![]
     }
@@ -657,7 +658,9 @@ fn run_group(
         events(Event::Phase(owner.clone(), Phase::Installing));
         let started = Instant::now();
         let argv: Vec<&str> = cmd.iter().map(String::as_str).collect();
-        let timeout = ctx.config.command_timeout * todo.len() as u64;
+        // A shared command gets more time, not the sum: 15 formulae would have 7.5 hours to hang.
+        let one = ctx.config.command_timeout;
+        let timeout = (one * todo.len() as u64).min(one.max(2 * 3600));
         let run = |detach_tty: bool| {
             let env = tool_env(&steps[group[first]].update.provider, &cmd);
             if !detach_tty {
@@ -1064,6 +1067,9 @@ mod tests {
         assert_eq!(d[3], vec![0, 1, 2], "npm runs after homebrew");
         assert_eq!(d[4], vec![0, 1, 2, 3], "packages wait for the manager's self-update");
         assert!(d[5].is_empty());
+        let mut chrome = mk("homebrew", "google-chrome");
+        chrome.update.source = "Homebrew cask".into();
+        assert_eq!(dependencies(&reg, &[chrome, mk("homebrew", "node"), mk("npm", "typescript")])[2], [1], "npm waits for formulae, not for apps");
         assert_eq!(tool(Some(&vec!["sudo".into(), "softwareupdate".into()])), "softwareupdate");
         assert_eq!(tool(Some(&vec!["/Library/x/msupdate".into()])), "msupdate");
     }
@@ -1272,6 +1278,37 @@ lz4 1.11.1 -> 1.12.0";
         assert!(matches!(marker("::bytes 5 10", &g), Some(Event::Bytes(3, 5, Some(10)))));
         assert!(matches!(marker("::bytes 5", &g), Some(Event::Bytes(3, 5, None))));
         assert!(marker("Downloading https://x", &g).is_none() && marker("::bytes x", &g).is_none());
+    }
+
+    #[test]
+    fn a_shared_command_has_a_time_limit_and_never_asks() {
+        struct Spy(Mutex<Vec<(u64, bool)>>);
+        impl crate::shell::Runner for Spy {
+            fn run(&self, argv: &[&str], o: &RunOpts) -> RunResult {
+                if argv[0] == "brew" {
+                    self.0.lock().unwrap().push((o.timeout.as_secs(), o.env.contains(&("HOMEBREW_NO_ASK", "1"))));
+                    return RunResult { cancelled: true, ..Default::default() };
+                }
+                RunResult { out: "1.0".into(), ..Default::default() }
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let limit = |n: usize, one: u64| {
+            let spy = Arc::new(Spy(Mutex::default()));
+            let mut c = ctx(MockRunner::new(&[]));
+            c.runner = spy.clone();
+            c.config.command_timeout = one;
+            let steps: Vec<Step> = (0..n).map(|i| brew(&format!("p{i}"))).collect();
+            let (h, p) = hist();
+            execute(&c, &[Box::new(Fake)], &steps, false, &Control::default(), &h, &|_| {});
+            let _ = std::fs::remove_file(p);
+            let (secs, no_ask) = spy.0.lock().unwrap()[0];
+            assert!(no_ask);
+            secs
+        };
+        assert_eq!((limit(2, 1800), limit(15, 1800), limit(15, 9000)), (3600, 7200, 9000));
     }
 
     #[test]
