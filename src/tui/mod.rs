@@ -164,7 +164,7 @@ pub fn run(cfg: Config) -> i32 {
     app.help = app.snap.date == 0;
     let mut term = ratatui::init();
     let mut result = 0;
-    while !app.quit {
+    while !app.may_exit() {
         if std::mem::take(&mut app.redraw) {
             let _ = term.clear();
         }
@@ -184,9 +184,14 @@ pub fn run(cfg: Config) -> i32 {
         app.tick = app.tick.wrapping_add(1);
     }
     ratatui::restore();
-    if let Some(e) = &app.exec {
-        // Quit while running: the current step was allowed to finish, nothing new started.
-        e.control.abort();
+    // The screen failed during an install: the running steps still have to end and be recorded.
+    app.request_quit();
+    if !app.may_exit() {
+        eprintln!("Waiting for the running steps to finish…");
+    }
+    while !app.may_exit() {
+        app.drain();
+        std::thread::sleep(Duration::from_millis(100));
     }
     result
 }
@@ -243,6 +248,21 @@ impl App {
 
     pub fn busy(&self) -> bool {
         self.exec.as_ref().is_some_and(|e| !e.done) || self.rollback_busy
+    }
+
+    /// Quit was asked and nothing is being installed or undone any more.
+    fn may_exit(&self) -> bool {
+        self.quit && !self.busy()
+    }
+
+    /// Running steps finish, are verified and recorded, then the app closes.
+    fn request_quit(&mut self) {
+        self.quit = true;
+        if let Some(x) = self.exec.as_ref().filter(|x| !x.done) {
+            x.control.abort();
+            self.tab = Tab::Smart;
+            self.flash("Upkeep closes when the running steps finish.");
+        }
     }
 
     fn start_scan(&mut self, fresh: bool) {
@@ -516,12 +536,7 @@ impl App {
                 self.flash(format!("Excluded {id}. Undo in Settings."));
             }
             Modal::Rollback(rec) => self.start_rollback(*rec),
-            Modal::Quit => {
-                if let Some(x) = &self.exec {
-                    x.control.abort();
-                }
-                self.quit = true;
-            }
+            Modal::Quit => self.request_quit(),
         }
     }
 
@@ -771,6 +786,10 @@ impl App {
     }
 
     fn start_exec(&mut self) {
+        // The scan would end with a picture from before the install (and both use Homebrew).
+        if self.scanning {
+            return self.flash("Still checking for updates: press enter again when it is done.");
+        }
         let Some(plan) = &self.plan else { return };
         let steps = plan.executable(self.include_high);
         if steps.iter().any(|s| s.update.requires_admin) {
@@ -986,6 +1005,50 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         press(&mut app, KeyCode::Char('g'));
         assert!(render(&mut app, 120, 36).contains("Search: g"));
+    }
+
+    #[test]
+    fn quit_waits_for_the_running_step_and_a_scan_blocks_installing() {
+        /// The command takes a while; the version is the new one after it.
+        struct Slow(std::sync::atomic::AtomicBool);
+        impl crate::shell::Runner for Slow {
+            fn run(&self, argv: &[&str], _: &crate::shell::RunOpts) -> crate::shell::RunResult {
+                use std::sync::atomic::Ordering::SeqCst;
+                if argv[0] == "true" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    self.0.store(true, SeqCst);
+                }
+                let v = if self.0.load(SeqCst) { "2.103.3" } else { "2.103.1" };
+                crate::shell::RunResult { out: format!("gh {v}"), ..Default::default() }
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut app = sample();
+        app.ctx.runner = Arc::new(Slow(false.into()));
+        app.sel.insert("homebrew:gh".into());
+        app.make_plan();
+        app.scanning = true;
+        app.start_exec();
+        assert!(app.exec.is_none(), "not while a scan is running");
+        app.scanning = false;
+        app.start_exec();
+        let drain_until = |app: &mut App, ok: &dyn Fn(&App) -> bool| {
+            let t = Instant::now();
+            while !ok(app) {
+                assert!(t.elapsed() < Duration::from_secs(10), "timed out");
+                app.drain();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        drain_until(&mut app, &|a| !a.exec.as_ref().unwrap().running.is_empty());
+        app.ask_quit();
+        app.key(KeyEvent::from(KeyCode::Char('y')));
+        assert!(app.quit && !app.may_exit(), "the step is still running");
+        drain_until(&mut app, &App::may_exit);
+        assert_eq!(app.exec.as_ref().unwrap().outcomes[0], Some(Outcome::Success("2.103.3".into())), "verified");
+        assert!(app.hist.iter().any(|r| r.name == "gh" && r.outcome == "success"), "recorded");
     }
 
     #[test]
