@@ -183,6 +183,8 @@ flowchart LR
      cores and current load (2–8; set `"jobs": N` in `config.json` to fix it).
    - Homebrew downloads (`brew fetch`) start right away, side by side, so the install
      itself mostly unpacks. Vendor app downloads run fully in parallel.
+   - Homebrew formulae are upgraded by one `brew upgrade`, once all are downloaded: one at a
+     time, brew would also upgrade the dependents of each, which are steps of their own.
    - Steps that share a tool (`brew`, `npm`, `pip`…) never overlap: those tools lock or
      share state. Steps needing your password run alone, so the `sudo` prompt stays readable.
 4. **Risk.**

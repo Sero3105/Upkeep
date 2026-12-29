@@ -206,6 +206,21 @@ pub fn execute(
         let free_tool = steps[i].update.independent || s.tools.get(&tools[i]).copied().unwrap_or(0) == 0;
         s.fetched[i] && free_tool && (!solo(i) || s.running == 0)
     };
+    // Every pending step that can share step i's command, dependencies included (brew orders them).
+    // One call for all: `brew upgrade lz4` alone would also upgrade its outdated dependents, i.e.
+    // other steps of this plan, under lz4's name.
+    let batch = |s: &Sched, i: usize| {
+        let key = batch_key(&steps[i].update).filter(|_| !control.skipped(i));
+        if key.is_none() {
+            return vec![i];
+        }
+        (0..n).fold(vec![], |mut g, j| {
+            if s.pending[j] && !control.skipped(j) && batch_key(&steps[j].update) == key && deps[j].iter().all(|d| s.done[*d] || g.contains(d)) {
+                g.push(j);
+            }
+            g
+        })
+    };
 
     let worker = || {
         loop {
@@ -217,12 +232,11 @@ pub fn execute(
                         return;
                     }
                     let room = s.running < job_limit(&ctx.config, s.running);
-                    if let Some(i) = (0..n).find(|&i| ready(&s, i) && (room || control.skipped(i))) {
-                        // Later steps that are ready too and differ only in the package name ride along.
-                        let mut group = vec![i];
-                        if let Some(k) = batch_key(&steps[i].update).filter(|_| !control.skipped(i)) {
-                            group.extend((i + 1..n).filter(|&j| !control.skipped(j) && ready(&s, j) && batch_key(&steps[j].update).as_ref() == Some(&k)));
-                        }
+                    let next = (0..n)
+                        .filter(|&i| ready(&s, i) && (room || control.skipped(i)))
+                        .map(|i| (i, batch(&s, i)))
+                        .find(|(_, g)| g.len() == 1 || g.iter().all(|&j| s.fetched[j]));
+                    if let Some((i, group)) = next {
                         group.iter().for_each(|&j| s.pending[j] = false);
                         s.running += 1;
                         *s.tools.entry(tools[i].clone()).or_default() += 1;
@@ -302,11 +316,25 @@ fn fetch(ctx: &Ctx, step: &Step, i: usize, control: &Control, events: &(dyn Fn(E
     }
 }
 
-/// Per-file bookkeeping (a font cask moves dozens of files, cleanup lists every old path): kept in
-/// history, left out of the live view so the lines that matter stay readable.
-fn noise(l: &str) -> bool {
-    let l = l.trim_start();
-    ["==> Backing up ", "==> Removing ", "==> Moving ", "==> Purging files ", "==> Cleanup", "Removing: "].iter().any(|p| l.starts_with(p))
+/// Tool output that is not progress of a package: brew's plan, summary and caveats, headings that
+/// repeat what the step's own line says, per-file bookkeeping. Kept in history, left out of the live
+/// view. In brew's output a heading rules the lines below it: `quiet` carries that between calls.
+fn noise(l: &str, quiet: &mut bool, brew: bool) -> bool {
+    const QUIET: [&str; 12] = [
+        "Backing up ", "Removing ", "Moving ", "Purging files ", "Cleanup", "Fetching ", "Would upgrade ", "Not upgrading ", "Upgrading ", "Upgraded ", "Installing ", "Caveats",
+    ];
+    let l = l.trim();
+    if let Some(h) = l.strip_prefix("==> ") {
+        // A bare package name is a sub-heading of the caveats.
+        if QUIET.iter().any(|p| h.starts_with(p)) {
+            *quiet = true;
+        } else if h.contains(' ') {
+            *quiet = false;
+        }
+    } else if !brew || ["Error", "Warning", "🍺"].iter().any(|p| l.starts_with(p)) {
+        *quiet = false;
+    }
+    *quiet || l.starts_with("Removing: ")
 }
 
 /// Keep Homebrew from refreshing its index (or printing hints) on every command.
@@ -326,16 +354,22 @@ fn batch_key(u: &Update) -> Option<String> {
     ok.then(|| c[..c.len() - 1].join(" "))
 }
 
-/// The step a line of shared output is about: the longest package name it mentions as a word.
-fn mentioned(line: &str, names: &[&str]) -> Option<usize> {
+/// The package a line of shared brew output moves on to; None = still the previous one.
+/// The last name counts (`Upgrading node dependency: simdjson`), the longest if two start together.
+fn subject(line: &str, names: &[&str]) -> Option<usize> {
+    let line = line.trim();
+    let moves = ["==> Upgrading ", "==> Installing ", "==> Pouring ", "🍺", "Error", "Warning"].iter().any(|p| line.starts_with(p));
+    if !moves || line.starts_with("==> Installing dependencies for ") {
+        return None;
+    }
     let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || "_@".contains(c));
-    let hit = |n: &str| {
-        line.match_indices(n).any(|(at, _)| {
+    let last = |n: &str| {
+        line.rmatch_indices(n).map(|(at, _)| at).find(|&at| {
             let before = line[..at].chars().next_back();
             !word(before) && before != Some('-') && !word(line[at + n.len()..].chars().next())
         })
     };
-    (0..names.len()).filter(|&k| hit(names[k])).max_by_key(|&k| names[k].len())
+    (0..names.len()).filter_map(|k| Some((last(names[k])?, names[k].len(), k))).max().map(|m| m.2)
 }
 
 fn record(u: &Update) -> Record {
@@ -398,7 +432,10 @@ fn run_group(
         } else if u.command.is_none() {
             Some(Outcome::Skipped("no command: manual update".into()))
         } else {
-            events(Event::Started(i));
+            // In a shared command a step starts when brew gets to it, see `on_line`.
+            if group.len() == 1 {
+                events(Event::Started(i));
+            }
             // Already done (e.g. pulled in by an earlier dependency upgrade, or a previous interrupted run).
             installed(i).filter(|v| !version::is_newer(&u.latest, v)).map(Outcome::AlreadyCurrent)
         };
@@ -420,12 +457,18 @@ fn run_group(
             control.running.lock().unwrap().insert(group[k], token.clone());
         });
         let tail = Mutex::new(VecDeque::new());
-        let cur = AtomicUsize::new(0);
+        let brew = cmd.first().is_some_and(|c| c == "brew");
+        let live = Mutex::new((0, false, HashSet::new()));
         let on_line = |l: &str| {
-            if !noise(l) {
-                let k = mentioned(l, &names).unwrap_or_else(|| cur.load(Ordering::Relaxed));
-                cur.store(k, Ordering::Relaxed);
-                events(Event::Line(group[todo[k]], l.to_string()));
+            let (cur, quiet, started) = &mut *live.lock().unwrap();
+            if let Some(k) = subject(l, &names).filter(|_| group.len() > 1) {
+                *cur = k;
+                if started.insert(k) {
+                    events(Event::Started(group[todo[k]]));
+                }
+            }
+            if !noise(l, quiet, brew) {
+                events(Event::Line(group[todo[*cur]], l.to_string()));
             }
             let mut t = tail.lock().unwrap();
             t.push_back(l.to_string());
@@ -793,7 +836,7 @@ mod tests {
         let providers: Vec<Box<dyn Provider>> = vec![Box::new(Fake)];
         let steps = vec![brew("a"), brew("b"), brew("c")];
         let (h, p) = hist();
-        let m = std::sync::Arc::new(MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "==> Upgrading b").on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0").on("fake-ver b", 0, "1.0").on("fake-ver b", 0, "2.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"));
+        let m = std::sync::Arc::new(MockRunner::new(&[]).on("brew upgrade --formula a b c", 0, "==> Upgrading b\n==> Pouring b--2.0.tar.gz").on("fake-ver a", 0, "1.0").on("fake-ver a", 0, "2.0").on("fake-ver b", 0, "1.0").on("fake-ver b", 0, "2.0").on("fake-ver c", 0, "1.0").on("fake-ver c", 0, "2.0"));
         let mut c = ctx(MockRunner::new(&[]));
         c.runner = m.clone();
         let lines = Mutex::new(vec![]);
@@ -804,7 +847,7 @@ mod tests {
         });
         assert!(out.iter().all(|o| matches!(o, Outcome::Success(v) if v == "2.0")), "{out:?}");
         assert_eq!(m.calls.lock().unwrap().iter().filter(|k| k.starts_with("brew")).count(), 1, "one brew call for three formulae");
-        assert_eq!(lines.into_inner().unwrap(), vec![(1, "==> Upgrading b".to_string())], "shared output goes to the step it names");
+        assert_eq!(lines.into_inner().unwrap(), vec![(1, "==> Pouring b--2.0.tar.gz".to_string())], "shared output goes to the step it names");
 
         // Shared command fails: a got updated anyway, b and c are retried alone with their own result.
         let m = std::sync::Arc::new(
@@ -826,20 +869,76 @@ mod tests {
     }
 
     #[test]
-    fn shared_output_line_names_the_longest_matching_package() {
-        let names = ["font-geist", "font-geist-mono", "gh", "uv"];
-        assert_eq!(mentioned("==> Upgrading font-geist-mono", &names), Some(1));
-        assert_eq!(mentioned("==> Pouring gh--2.107.0.arm64_golden_gate.bottle.tar.gz", &names), Some(2));
-        assert_eq!(mentioned("🍺  /opt/homebrew/Cellar/uv/0.13.15: 17 files", &names), Some(3));
-        assert_eq!(mentioned("==> Fetching github stuff", &names), None);
+    fn brew_batch_waits_for_every_download_and_includes_dependencies() {
+        let mut steps = vec![brew("lz4"), brew("fzf"), brew("mysql")];
+        steps[2].update.dependencies = vec!["lz4".into()];
+        for s in &mut steps {
+            s.update.prefetch = Some(vec!["fake-fetch".into(), s.update.name.clone()]);
+        }
+        // Two fetchers for three downloads: the last one ends well after the first two.
+        let t = timed(&steps, 2);
+        let order = t.order.lock().unwrap();
+        assert_eq!(order[3], "brew upgrade --formula lz4 fzf mysql", "{order:?}");
+        assert!(!overlap(&t, "fake-fetch", "brew upgrade"));
     }
 
     #[test]
-    fn brew_file_shuffling_is_noise_but_progress_is_not() {
-        assert!(noise("==> Moving Font 'GeistMono-Bold.otf' to '/Users/x/Library/Fonts/GeistMono-Bold.otf'"));
-        assert!(noise("Removing: /opt/homebrew/Cellar/gh/2.106.1... (252 files, 40MB)"));
-        assert!(!noise("==> Upgrading gh"));
-        assert!(!noise("Error: gh: no bottle available"));
+    fn shared_output_goes_to_the_package_brew_is_working_on() {
+        // Shortened from a real Homebrew 7 run.
+        let out = "==> Fetching downloads for: lz4, mysql@8.4 and node
+==> Would upgrade 3 requested outdated packages
+lz4       1.11.1     -> 1.12.0     (364.2KB)
+mysql@8.4 8.4.13.1_1 -> 8.4.13.1_2 (83.3MB)
+==> Not upgrading pipx: installed runtime dependencies satisfy bottle metadata
+✔︎ Bottle Manifest protobuf (37.1)
+==> Upgrading lz4
+  1.11.1 -> 1.12.0
+==> Pouring lz4--1.12.0.arm64_golden_gate.bottle.tar.gz
+🍺  /opt/homebrew/Cellar/lz4/1.12.0: 28 files, 945.7KB
+==> Upgrading mysql@8.4
+==> Upgrading mysql@8.4 dependency: protobuf (37.0 -> 37.1)
+==> Pouring protobuf--37.1.arm64_golden_gate.bottle.tar.gz
+==> Installing mysql@8.4
+==> Pouring mysql@8.4--8.4.13.1_2.arm64_golden_gate.bottle.tar.gz
+==> Installing dependencies for node: libnghttp2 and simdjson
+Error: node: no bottle available
+try again
+==> Cleanup
+Removing: /opt/homebrew/Cellar/lz4/1.11.1... (28 files, 835.7KB)
+==> Caveats
+==> mysql@8.4
+To connect run:
+==> Upgraded 3 requested outdated packages
+lz4 1.11.1 -> 1.12.0";
+        let names = ["lz4", "mysql@8.4", "node", "protobuf", "simdjson"];
+        let (mut cur, mut quiet) = (0, false);
+        let mut seen = vec![];
+        for l in out.lines() {
+            cur = subject(l, &names).unwrap_or(cur);
+            if !noise(l, &mut quiet, true) {
+                seen.push((names[cur], l.split("--").next().unwrap().split(": ").next().unwrap()));
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![
+                ("lz4", "==> Pouring lz4"),
+                ("lz4", "🍺  /opt/homebrew/Cellar/lz4/1.12.0"),
+                ("protobuf", "==> Pouring protobuf"),
+                ("mysql@8.4", "==> Pouring mysql@8.4"),
+                ("node", "Error"),
+                ("node", "try again"),
+            ]
+        );
+        assert_eq!(subject("==> Upgrading font-geist-mono", &["font-geist", "font-geist-mono"]), Some(1));
+        assert_eq!(subject("==> Upgrading github-stuff", &["gh"]), None);
+    }
+
+    #[test]
+    fn app_install_output_stays_visible_after_the_brew_heading() {
+        let mut quiet = false;
+        assert!(noise("==> Fetching stats from homebrew/cask", &mut quiet, false));
+        assert!(!noise("Verified: 3.1.6, notarized", &mut quiet, false));
     }
 
     #[test]
