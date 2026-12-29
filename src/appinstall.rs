@@ -208,20 +208,19 @@ pub fn install(app: &str, source: &str, check_only: bool) -> Result<String, Stri
         return Err(e);
     }
     remove(&old_tmp, root)?;
-    prune_backups(&backup);
+    prune_backups(app, &backup, &id);
     println!("Installed {new_ver}; previous version kept at {}", backup.display());
     Ok(new_ver)
 }
 
 /// Keep only the newest backup per app: targeted, not a full software archive.
-fn prune_backups(keep: &Path) {
-    let Some(dir) = keep.parent() else { return };
-    let stem = keep.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let prefix = stem.rsplit_once('-').map(|(p, _)| format!("{p}-")).unwrap_or_default();
-    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with(&prefix) && n != stem {
-            let _ = remove(&e.path(), false);
+/// A backup is this app's only if its own bundle id says so and its name is exactly what
+/// `backup_path` gives this app at the version inside: "Foo-Bar-1.0" is never Foo's.
+fn prune_backups(app: &Path, keep: &Path, id: &str) {
+    for e in keep.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p != keep && plist(&p, "CFBundleIdentifier").as_deref() == Some(id) && p == backup_path(&app.to_string_lossy(), &versions(&p).0) {
+            let _ = remove(&p, false);
         }
     }
 }
@@ -267,16 +266,25 @@ mod tests {
         assert!(n(("1.1", ""), ("1.0", "7")) && !n(("1.0", ""), ("1.0", "7")));
     }
 
+    fn bundle(app: &Path, id: &str, short: &str, build: &str) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let xml = [("CFBundleIdentifier", id), ("CFBundleShortVersionString", short), ("CFBundleVersion", build), ("CFBundleExecutable", "run")].map(|(k, v)| format!("<key>{k}</key><string>{v}</string>")).join("");
+        std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{xml}</dict></plist>")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/run"), "#!/bin/sh\nread x\n").unwrap();
+        run(&["chmod", "+x", &app.join("Contents/MacOS/run").to_string_lossy()]).unwrap();
+    }
+
     #[test]
     fn backup_names_and_pruning() {
-        let b = backup_path("/Applications/TablePlus.app", "6.1");
-        assert!(b.ends_with("backups/TablePlus-6.1.app"));
-        let dir = std::env::temp_dir().join(format!("upkeep-prune-{}", std::process::id()));
-        for n in ["Foo-1.0.app", "Foo-2.0.app", "Foobar-1.0.app"] {
-            std::fs::create_dir_all(dir.join(n)).unwrap();
+        assert!(backup_path("/Applications/TablePlus.app", "6.1").ends_with("backups/TablePlus-6.1.app"));
+        let b = |name: &str, v: &str| backup_path(&format!("{name}.app"), v);
+        let all = [("Pru", "1.0-rc1", "test.pru"), ("Pru", "1.0", "test.pru"), ("Pru", "2.0", "test.pru"), ("Pru-Bar", "1.0", "test.bar"), ("Pru-Beta", "1.0", "test.pru")];
+        for (name, v, id) in all {
+            bundle(&b(name, v), id, v, "1");
         }
-        prune_backups(&dir.join("Foo-2.0.app"));
-        assert!(!dir.join("Foo-1.0.app").exists() && dir.join("Foo-2.0.app").exists() && dir.join("Foobar-1.0.app").exists());
-        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(b("Pru", "unknown")).unwrap();
+        prune_backups(Path::new("/Applications/Pru.app"), &b("Pru", "2.0"), "test.pru");
+        let left = all.map(|(name, v, _)| b(name, v).exists());
+        assert_eq!((left, b("Pru", "unknown").exists()), ([false, false, true, true, true], true));
     }
 }
