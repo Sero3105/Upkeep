@@ -30,29 +30,25 @@ pub fn assess(u: &Update) -> (Risk, Vec<String>) {
     };
     let b = bump(&u.current, &u.latest);
     if crate::version::is_newer(&u.current, &u.latest) {
-        raise(Risk::Medium, format!("target {} is older than installed {}: downgrade", u.latest, u.current), &mut risk);
+        raise(Risk::Medium, "older than the version you have".into(), &mut risk);
     }
     match b {
-        Bump::Major | Bump::Minor if u.is_runtime => raise(Risk::High, format!("language runtime {} → {}: projects may break", u.current, u.latest), &mut risk),
-        Bump::Major => raise(Risk::Medium, format!("major version change {} → {}", u.current, u.latest), &mut risk),
-        Bump::Unknown => raise(Risk::Medium, "versions not comparable".into(), &mut risk),
+        Bump::Major | Bump::Minor if u.is_runtime => raise(Risk::High, "new version of a language: your projects may need changes".into(), &mut risk),
+        Bump::Major => raise(Risk::Medium, "new major version".into(), &mut risk),
+        Bump::Unknown => raise(Risk::Medium, "can't tell how big this update is".into(), &mut risk),
         _ => {}
     }
     if u.dependents.len() >= 5 {
-        raise(Risk::Medium, format!("{} installed packages depend on it", u.dependents.len()), &mut risk);
+        raise(Risk::Medium, format!("used by {} other packages", u.dependents.len()), &mut risk);
     }
     if u.notes.iter().any(|n| n.contains("externally managed")) {
-        raise(Risk::Medium, "package inside Homebrew's Python (PEP 668): may conflict with Homebrew".into(), &mut risk);
+        raise(Risk::Medium, "shared with Homebrew's Python".into(), &mut risk);
     }
     if u.notes.iter().any(|n| n.contains("deprecated")) {
-        raise(Risk::Medium, "deprecated upstream".into(), &mut risk);
+        raise(Risk::Medium, "no longer maintained".into(), &mut risk);
     }
     if why.is_empty() {
-        why.push(match b {
-            Bump::Minor => "minor update".into(),
-            Bump::Patch => "patch update".into(),
-            _ => "routine update".into(),
-        });
+        why.push("small update".into());
     }
     (risk, why)
 }
@@ -225,7 +221,7 @@ mod tests {
         assert_eq!(assess(&shared).0, Risk::Medium);
         let (r, why) = assess(&up("homebrew", "openssl@3", "3.6.4", "3.5.9"));
         assert_eq!(r, Risk::Medium);
-        assert!(why[0].contains("downgrade"));
+        assert!(why[0].contains("older"));
     }
 
     #[test]
