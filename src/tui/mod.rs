@@ -103,7 +103,7 @@ enum Msg {
     Health(Box<Report>),
     Exec(ExecEvent),
     ExecDone(Vec<Outcome>),
-    Rollback(Result<Record, String>),
+    Rollback(Result<Box<Record>, String>),
 }
 
 pub struct App {
@@ -720,7 +720,7 @@ impl App {
         let (ctx, reg, tx) = (self.ctx.clone(), self.reg.clone(), self.tx.clone());
         std::thread::spawn(move || {
             let r = executor::rollback(&ctx, &reg, &rec, false, &History::open(), &|_| {});
-            let _ = tx.send(Msg::Rollback(r));
+            let _ = tx.send(Msg::Rollback(r.map(Box::new)));
         });
     }
 

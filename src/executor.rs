@@ -678,6 +678,8 @@ fn run_group(
             r = run(false);
         }
         control.running.lock().unwrap().extend(todo.iter().map(|&k| (group[k], None)));
+        let took = started.elapsed().as_secs_f64();
+        let batch_id = history::new_id();
         events(Event::Phase(owner.clone(), Phase::Verifying));
         let tail: Vec<String> = tail.into_inner().unwrap().into();
         for &k in &todo {
@@ -717,8 +719,11 @@ fn run_group(
                 }
             let rec = &mut recs[k];
             rec.command = cmd.clone();
-            rec.duration = started.elapsed().as_secs_f64();
+            rec.duration = took;
             rec.output_tail = tail.clone();
+            if batch {
+                (rec.shared, rec.batch) = (todo.len(), batch_id.clone());
+            }
             out[k] = Some(finish(hist, events, i, u, rec, o));
         }
     }
@@ -782,6 +787,8 @@ pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, intera
         operation: "rollback".into(),
         command: cmd,
         duration: started.elapsed().as_secs_f64(),
+        shared: 0,
+        batch: String::new(),
         outcome: o.key().into(),
         detail: Some(o.detail()),
         rollback: None,
@@ -1111,7 +1118,10 @@ mod tests {
         assert_eq!(out[0], Outcome::Success("2.0".into()));
         assert!(matches!(out[1], Outcome::Failed(_)), "{:?}", out[1]);
         assert_eq!(out[2], Outcome::Success("2.0".into()));
-        assert_eq!(h.load().0.len(), 6, "one record per step and run, retries included once");
+        let recs = h.load().0;
+        assert_eq!(recs.len(), 6, "one record per step and run, retries included once");
+        let shared: Vec<_> = recs.iter().rev().map(|r| (r.name.as_str(), r.shared, r.output_tail.len())).collect();
+        assert_eq!(shared, [("a", 3, 3), ("b", 3, 3), ("c", 3, 3), ("a", 3, 0), ("b", 0, 0), ("c", 0, 0)], "retried alone = a record of its own");
         let _ = std::fs::remove_file(p);
     }
 

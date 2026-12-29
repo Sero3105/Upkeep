@@ -232,7 +232,7 @@ pub fn history(cfg: Config, args: &Args) -> i32 {
         println!("  operation: {} {} → {}", r.operation, r.from, r.to);
         println!("  command:   {}", r.command.join(" "));
         println!("  outcome:   {} — {}", r.outcome, r.detail.clone().unwrap_or_default());
-        println!("  duration:  {:.1}s", r.duration);
+        println!("  duration:  {}", r.took());
         println!("  rollback:  {}", r.rollback.as_ref().map(|c| c.join(" ")).unwrap_or_else(|| "not supported".into()));
         let prev = history::previous_versions(&recs, &r.provider, &r.name);
         if !prev.is_empty() {
