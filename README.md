@@ -278,7 +278,7 @@ cargo build --release
 ```
 
 Data lives in `~/.config/upkeep/` (`config.json`, `history.jsonl`, `last-scan.json`,
-`slow-scan.json`, `upkeep.log`, and `run.lock` / `run.json` for the run in progress). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
+`slow-scan.json`, `upkeep.log`, and `run.lock`, `apps.lock` and `run.json` for the run in progress). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
 macOS and Microsoft AutoUpdate checks (4–11 s each) for an hour; `r` in the TUI, or installing
 one of their updates, checks them again.
 
