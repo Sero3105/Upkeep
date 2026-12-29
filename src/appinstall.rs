@@ -1,14 +1,19 @@
 //! Installs a self-updating (Sparkle) app's update from its vendor feed, the way Sparkle would,
 //! but with stricter checks before touching anything:
-//!   HTTPS download → unpack (zip / dmg / tar) → same bundle id → valid code signature →
-//!   SAME Team ID as the installed app → Gatekeeper/notarization → newer version.
+//!   HTTPS download → unpack (zip / dmg / tar) → same bundle id → copy next to the installed app →
+//!   that copy: SAME Team ID as the installed app → Gatekeeper → valid Developer ID signature,
+//!   notarized → newer version → swap.
 //! The old bundle is kept as a backup (rollback = put it back). Runs as `upkeep __app-install`.
 
 use crate::config;
+use crate::shell::{RunOpts, Runner, SystemRunner};
 use crate::version;
 use std::cmp::Ordering;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 fn run(args: &[&str]) -> Result<String, String> {
     let out = Command::new(args[0]).args(&args[1..]).stdin(Stdio::inherit()).output().map_err(|e| format!("{}: {e}", args[0]))?;
@@ -52,10 +57,33 @@ fn newer(new: &(String, String), old: &(String, String)) -> bool {
     }
 }
 
-fn team_id(app: &Path) -> Option<String> {
-    let out = Command::new("codesign").args(["-dv", "--verbose=2"]).arg(app).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stderr);
-    text.lines().find_map(|l| l.strip_prefix("TeamIdentifier=")).map(str::to_string).filter(|t| t != "not set")
+/// Signature checks go through `Runner`, so tests can fake their answers.
+fn check(r: &dyn Runner, argv: &[&str]) -> Result<String, String> {
+    let x = r.run(argv, &RunOpts { timeout: Duration::from_secs(600), detach_tty: false, ..Default::default() });
+    if x.ok() { Ok(x.out + &x.err) } else { Err(x.err.trim().to_string()) }
+}
+
+fn team_id(r: &dyn Runner, app: &Path) -> Option<String> {
+    let text = check(r, &["codesign", "-dv", "--verbose=2", &app.to_string_lossy()]).ok()?;
+    // Alphanumeric only ("not set" is not): it ends up inside a code requirement.
+    text.lines().find_map(|l| l.strip_prefix("TeamIdentifier=")).filter(|t| t.bytes().all(|b| b.is_ascii_alphanumeric())).map(str::to_string)
+}
+
+/// Signed by `team`, accepted by Gatekeeper, notarized, and not modified since.
+fn verify(r: &dyn Runner, app: &Path, team: &str) -> Result<(), String> {
+    let path = app.to_string_lossy();
+    let found = team_id(r, app).ok_or("downloaded app is not signed")?;
+    if found != team {
+        return Err(format!("Team ID mismatch: installed app signed by {team}, download by {found}. Not installing."));
+    }
+    // Before codesign: `notarized` below only knows tickets macOS has already looked up.
+    check(r, &["spctl", "--assess", "--type", "execute", &path]).map_err(|e| format!("Gatekeeper rejected the download: {e}"))?;
+    // Apple-issued Developer ID certificate of that team. The two OIDs mark its issuer and its leaf (Apple TN3127).
+    let rule = format!(
+        "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\" and notarized"
+    );
+    check(r, &["codesign", "--verify", "--deep", "--strict", "-R", &rule, &path]).map_err(|e| format!("signature check failed: {e}"))?;
+    Ok(())
 }
 
 fn find_app(dir: &Path, bundle_id: &str, depth: u8) -> Option<PathBuf> {
@@ -80,7 +108,6 @@ pub fn writable(p: &Path) -> bool {
 /// Replacing a bundle needs root only if someone else owns it or /Applications is locked.
 /// Read-only bundles you own (common from DMGs) just get `chmod u+w`.
 pub fn needs_root(app: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let mine = std::fs::symlink_metadata(app).is_ok_and(|m| m.uid() == unsafe { libc::getuid() });
     !mine || !writable(app.parent().unwrap_or(Path::new("/")))
 }
@@ -98,16 +125,216 @@ pub fn backup_path(app: &str, version: &str) -> PathBuf {
     config::root().join("backups").join(format!("{name}-{version}.app"))
 }
 
-struct Cleanup {
-    dir: PathBuf,
-    mount: Option<PathBuf>,
+/// Where an update of `app` puts the new bundle (a folder holding it) and, during the swap, the old one.
+fn leftovers(app: &Path) -> (PathBuf, PathBuf) {
+    (app.with_extension("app.upkeep-new"), app.with_extension("app.upkeep-old"))
 }
 
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        if let Some(m) = &self.mount {
-            let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(m).status();
+/// Repair what an interrupted update left behind. `paths`: apps, or folders to search for leftovers.
+/// Only call it while no other Upkeep is installing. Returns what the user should know.
+/// `sudo`: may ask for the password; without it, leftovers that need root stay where they are.
+pub fn recover(paths: &[String], sudo: bool) -> Vec<String> {
+    let mut apps = std::collections::BTreeSet::new();
+    for p in paths.iter().map(PathBuf::from) {
+        if p.extension().is_some_and(|x| x == "app") {
+            apps.insert(p);
+            continue;
         }
+        let list = |d: &Path| std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).collect::<Vec<_>>();
+        for e in list(&p) {
+            // Vendor folders like "/Applications/Epson Software" hold apps too.
+            let inside = if e.extension().is_none_or(|x| x != "app") && !e.is_symlink() { list(&e) } else { vec![] };
+            for f in inside.into_iter().chain([e]) {
+                let app = f.with_extension("");
+                if f.extension().is_some_and(|x| x == "upkeep-old" || x == "upkeep-new") && app.extension().is_some_and(|x| x == "app") {
+                    apps.insert(app);
+                }
+            }
+        }
+    }
+    apps.iter().filter_map(|a| recover_app(a, sudo).unwrap_or_else(|e| Some(format!("{}: could not clean up an interrupted update: {e}", a.display())))).collect()
+}
+
+fn recover_app(app: &Path, sudo: bool) -> Result<Option<String>, String> {
+    let there = |p: &Path| p.symlink_metadata().is_ok();
+    let (new, old) = leftovers(app);
+    if !there(&new) && !there(&old) {
+        return Ok(None);
+    }
+    let missing = !there(app);
+    if missing && !there(&old) {
+        return Ok(Some(format!("{} is missing; an unchecked copy of its update is at {}", app.display(), new.display())));
+    }
+    let root = needs_root(if missing { &old } else { app });
+    if root && !sudo {
+        return Ok(missing.then(|| format!("an interrupted update left {0} out of place. Put it back with: sudo mv '{1}' '{0}'", app.display(), old.display())));
+    }
+    if missing {
+        run_maybe_sudo(&["mv", &old.to_string_lossy(), &app.to_string_lossy()], root)?;
+    } else if there(&old) {
+        // Older Upkeep versions restored straight into place: `app` may be half a copy.
+        if run(&["codesign", "--verify", "--deep", "--strict", &app.to_string_lossy()]).is_err() {
+            return Ok(Some(format!("{} looks damaged; its previous copy is kept at {}", app.display(), old.display())));
+        }
+        // Files a root helper left inside need root even when the bundle is yours.
+        remove(&old, root).or_else(|e| if sudo && !root { remove(&old, true) } else { Err(e) })?;
+    }
+    if there(&new) {
+        remove(&new, root)?;
+    }
+    Ok(missing.then(|| format!("{}: put back after an interrupted update", app.display())))
+}
+
+/// Recover before replacing `app`, and stop if that needs a decision from the user.
+fn prepare(app: &str) -> Result<(), String> {
+    recover(&[app.to_string()], true).iter().for_each(|m| println!("{m}"));
+    let (app, old) = (Path::new(app), leftovers(Path::new(app)).1);
+    if old.exists() {
+        return Err(format!("an interrupted update left {}: compare it with {} and delete the one you don't need", old.display(), app.display()));
+    }
+    if app.exists() { Ok(()) } else { Err(format!("{} is not installed", app.display())) }
+}
+
+/// Clear error instead of a copy that dies halfway.
+/// shortcut: ignores space macOS could purge on demand; ask Foundation for the "important usage" capacity if this refuses too often.
+fn room_for(src: &Path, dir: &Path) -> Result<(), String> {
+    fn size(p: &Path) -> u64 {
+        match p.symlink_metadata() {
+            Ok(m) if m.is_dir() => std::fs::read_dir(p).into_iter().flatten().flatten().map(|e| size(&e.path())).sum(),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    let dev = |p: &Path| p.metadata().map(|m| m.dev()).ok();
+    if dev(src) == dev(dir) {
+        return Ok(()); // An APFS clone takes no space.
+    }
+    let c = std::ffi::CString::new(dir.to_string_lossy().as_ref()).map_err(|e| e.to_string())?;
+    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
+        return Err(format!("{}: {}", dir.display(), std::io::Error::last_os_error()));
+    }
+    let (need, free) = (size(src), s.f_bavail as u64 * s.f_frsize);
+    if need > free {
+        return Err(format!("not enough disk space in {}: {:.1} GB needed, {:.1} GB free", dir.display(), need as f64 / 1e9, free as f64 / 1e9));
+    }
+    Ok(())
+}
+
+/// Refuse to replace a running app.
+fn closed(app: &Path) -> Result<(), String> {
+    // pgrep takes a regular expression: escape names like "Note++ (2).app".
+    let mut path = String::new();
+    for c in format!("{}/Contents/MacOS/", app.display()).chars() {
+        if r"\.[](){}*+?^$|".contains(c) {
+            path.push('\\');
+        }
+        path.push(c);
+    }
+    let name = app.file_stem().unwrap_or_default().to_string_lossy();
+    match Command::new("pgrep").args(["-f", "--", &path]).stdout(Stdio::null()).status().map(|s| s.code()) {
+        Ok(Some(1)) => Ok(()),
+        Ok(Some(0)) => Err(format!("{name} is open: quit it and try again")),
+        x => Err(format!("could not check whether {name} is open: pgrep {x:?}")),
+    }
+}
+
+/// Root's copy is closed to everyone else until it belongs to root, so what gets verified is what
+/// gets installed. No setuid bits: file modes are not covered by the signature.
+const STAGE_AS_ROOT: &str = r#"set -e; PATH=/usr/bin:/bin:/usr/sbin:/sbin
+mkdir -m 700 "$2"; ditto --clone --noacl "$1" "$3"
+chmod -R ug-s,u+w,a+rX,go-w "$3"; chown -hR "$4" "$2"; chmod 755 "$2""#;
+
+/// Never without an app for longer than the two renames, not even if Upkeep is stopped meanwhile.
+const SWAP: &str = r#"trap '' HUP INT TERM; PATH=/usr/bin:/bin:/usr/sbin:/sbin
+[ ! -e "$3" ] && mv "$1" "$3" || exit 1
+mv "$2" "$1" || { mv "$3" "$1"; exit 1; }
+[ -z "$4" ] || chown -hR "$4" "$1" || true"#;
+
+/// The new bundle next to the installed one. The copy goes away on drop, unless `swap` used it.
+struct Staged {
+    app: PathBuf,
+    new: PathBuf,
+    root: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let dir = leftovers(&self.app).0;
+        if dir.exists() {
+            let _ = remove(&dir, self.root);
+        }
+    }
+}
+
+impl Staged {
+    fn copy(src: &Path, app: &Path) -> Result<Staged, String> {
+        let (dir, parent) = (leftovers(app).0, app.parent().unwrap_or(Path::new("/")));
+        room_for(src, parent)?;
+        let st = Staged { app: app.into(), new: dir.join(app.file_name().unwrap_or_default()), root: needs_root(app) };
+        let (from, to) = (src.to_string_lossy(), st.new.to_string_lossy());
+        if st.root {
+            run_maybe_sudo(&["/bin/sh", "-c", STAGE_AS_ROOT, "sh", &from, &dir.to_string_lossy(), &to, "root:wheel"], true).map_err(|_| "could not copy the app as administrator")?;
+        } else {
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            run(&["ditto", "--clone", &from, &to])?;
+            if !writable(&st.new) {
+                run(&["chmod", "u+w", &to])?; // Read-only bundles can't move to another folder.
+            }
+        }
+        Ok(st)
+    }
+
+    fn swap(self) -> Result<(), String> {
+        closed(&self.app)?;
+        let old = leftovers(&self.app).1;
+        // Root's copy gets the owner of the app it replaces.
+        let owner = self.app.symlink_metadata().ok().filter(|_| self.root).map(|m| format!("{}:{}", m.uid(), m.gid())).unwrap_or_default();
+        let (app, new, tmp) = (self.app.to_string_lossy(), self.new.to_string_lossy(), old.to_string_lossy());
+        run_maybe_sudo(&["/bin/sh", "-c", SWAP, "sh", &app, &new, &tmp, &owner], self.root).map_err(|e| {
+            let why = e.rsplit_once("failed: ").map_or("", |x| x.1);
+            let hint = if why.contains("not permitted") { ". Allow your terminal in System Settings > Privacy & Security > App Management" } else { "" };
+            format!("could not replace {app}: {why}{hint}")
+        })?;
+        if let Err(e) = remove(&old, self.root) {
+            println!("Could not remove {tmp}, the next update will: {e}");
+        }
+        Ok(())
+    }
+}
+
+/// Fixed place per app for the download, so the next run cleans up after an interrupted one.
+struct Work {
+    dir: PathBuf,
+}
+
+impl Work {
+    fn open(app: &Path) -> Result<Work, String> {
+        let dir = std::env::temp_dir().join(format!("upkeep-app-{}", app.to_string_lossy().replace('/', "_")));
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir() && m.uid() == unsafe { libc::getuid() }) {
+            return Err(format!("{} is not a folder of yours", dir.display()));
+        }
+        let w = Work { dir };
+        w.clear();
+        std::fs::create_dir_all(w.dir.join("unpacked")).map_err(|e| e.to_string())?;
+        Ok(w)
+    }
+
+    /// Unmount the image and drop the unpacked files, also those of an interrupted run.
+    fn clear(&self) {
+        let mnt = self.dir.join("mnt");
+        if mnt.exists() {
+            let _ = Command::new("hdiutil").args(["detach", "-quiet", "-force"]).arg(&mnt).stderr(Stdio::null()).status();
+            let _ = std::fs::remove_dir(&mnt);
+        }
+        let _ = remove(&self.dir.join("unpacked"), false);
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        self.clear();
         let _ = remove(&self.dir, false);
     }
 }
@@ -115,26 +342,28 @@ impl Drop for Cleanup {
 /// `source`: an https URL (vendor feed) or `cask:<token>` (vendor download fetched by Homebrew,
 /// which checks the cask's sha256 when it has one).
 pub fn install(app: &str, source: &str, check_only: bool) -> Result<String, String> {
-    let app = Path::new(app);
-    let cask = source.strip_prefix("cask:");
-    if cask.is_none() && !source.starts_with("https://") {
+    if !source.starts_with("cask:") && !source.starts_with("https://") {
         return Err("refusing non-HTTPS download".into());
     }
+    install_with(&SystemRunner::new(), app, source, check_only)
+}
+
+fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Result<String, String> {
+    if !check_only {
+        prepare(app)?;
+    }
+    let app = Path::new(app);
     let id = plist(app, "CFBundleIdentifier").ok_or("installed app has no bundle id")?;
     let old = versions(app);
-    let old_team = team_id(app).ok_or("installed app is not signed by a developer: refusing to replace it automatically")?;
+    let old_team = team_id(r, app).ok_or("installed app is not signed by a developer: refusing to replace it automatically")?;
 
     // Before the download: finding out after fetching gigabytes wastes the wait.
     if !check_only {
-        let exe = app.join("Contents/MacOS");
-        if Command::new("pgrep").arg("-f").arg(exe.to_string_lossy().as_ref()).stdout(Stdio::null()).status().is_ok_and(|s| s.success()) {
-            return Err(format!("{} is open: quit it and try again", app.file_stem().unwrap_or_default().to_string_lossy()));
-        }
+        closed(app)?;
     }
 
-    let mut tmp = Cleanup { dir: std::env::temp_dir().join(format!("upkeep-app-{}", crate::history::new_id())), mount: None };
-    std::fs::create_dir_all(&tmp.dir).map_err(|e| e.to_string())?;
-    let file = match cask {
+    let tmp = Work::open(app)?;
+    let file = match source.strip_prefix("cask:") {
         Some(token) => {
             println!("Fetching cask {token} with Homebrew");
             let st = Command::new("brew").args(["fetch", "--cask", token]).env("HOMEBREW_NO_AUTO_UPDATE", "1").status().map_err(|e| e.to_string())?;
@@ -146,71 +375,84 @@ pub fn install(app: &str, source: &str, check_only: bool) -> Result<String, Stri
         None => {
             let f = tmp.dir.join("download");
             println!("Downloading {source}");
-            run(&["curl", "-fL", "--proto", "=https", "--retry", "2", "--max-time", "1800", "-sS", "-o", &f.to_string_lossy(), source])?;
+            let proto = if cfg!(test) { "=http" } else { "=https" }; // Tests use a local server without TLS.
+            run(&["curl", "-fL", "--proto", proto, "--retry", "2", "--max-time", "1800", "-sS", "-o", &f.to_string_lossy(), source])?;
             f
         }
     };
 
-    let head = std::fs::read(&file).map(|b| b[..b.len().min(8)].to_vec()).unwrap_or_default();
+    let mut head = vec![];
+    std::fs::File::open(&file).and_then(|f| f.take(8).read_to_end(&mut head)).map_err(|e| format!("{}: {e}", file.display()))?;
     let lower = format!("{source} {}", file.display()).to_lowercase();
     let unpacked = tmp.dir.join("unpacked");
-    std::fs::create_dir_all(&unpacked).map_err(|e| e.to_string())?;
     let search = if head.starts_with(b"PK") {
         run(&["ditto", "-x", "-k", &file.to_string_lossy(), &unpacked.to_string_lossy()])?;
-        unpacked.clone()
+        unpacked
     } else if lower.contains(".dmg") || !head.starts_with(b"xar!") && run(&["hdiutil", "imageinfo", &file.to_string_lossy()]).is_ok() {
         let mnt = tmp.dir.join("mnt");
         run(&["hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", &mnt.to_string_lossy(), &file.to_string_lossy()])?;
-        tmp.mount = Some(mnt.clone());
         mnt
     } else if lower.contains(".tar") || lower.ends_with(".tgz") || lower.ends_with(".tbz") {
         run(&["tar", "-xf", &file.to_string_lossy(), "-C", &unpacked.to_string_lossy()])?;
-        unpacked.clone()
+        unpacked
     } else {
         return Err("unsupported package format (installer .pkg?): update it from the app's own menu".into());
     };
-    let new = find_app(&search, &id, 2).ok_or(format!("download contains no app with bundle id {id}"))?;
+    let found = find_app(&search, &id, 2).ok_or(format!("download contains no app with bundle id {id}"))?;
 
-    println!("Verifying signature of {}", new.display());
-    run(&["codesign", "--verify", "--deep", "--strict", &new.to_string_lossy()])?;
-    let new_team = team_id(&new).ok_or("downloaded app is not signed")?;
-    if new_team != old_team {
-        return Err(format!("Team ID mismatch: installed app signed by {old_team}, download by {new_team}. Not installing."));
+    // Copy first, then check the copy: those exact bytes get installed, and reading a compressed
+    // image once instead of three times is much faster.
+    let staged = if check_only { None } else { Some(Staged::copy(&found, app)?) };
+    if staged.is_some() {
+        tmp.clear();
     }
-    run(&["spctl", "--assess", "--type", "execute", &new.to_string_lossy()]).map_err(|e| format!("Gatekeeper rejected the download: {e}"))?;
-    let ver = versions(&new);
+    let new = staged.as_ref().map_or(&found, |s| &s.new);
+    println!("Verifying signature of {}", new.display());
+    verify(r, new, &old_team)?;
+    if plist(new, "CFBundleIdentifier").as_ref() != Some(&id) {
+        return Err(format!("download is not {id}"));
+    }
+    let ver = versions(new);
     if !newer(&ver, &old) {
         return Err(format!("download is not newer ({} build {} vs installed {} build {})", ver.0, ver.1, old.0, old.1));
     }
-    let new_ver = ver.0;
-    println!("Verified: {new_ver}, Team ID {new_team}, notarized");
-    if check_only {
-        return Ok(format!("ready to install {new_ver}"));
-    }
+    println!("Verified: {}, Team ID {old_team}, notarized", ver.0);
+    let Some(staged) = staged else {
+        return Ok(format!("ready to install {}", ver.0));
+    };
 
+    // Previous version → backup (copy, so a failure below never leaves the app missing).
     let backup = backup_path(&app.to_string_lossy(), &old.0);
-    if let Some(dir) = backup.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    save_backup(app, &backup, &id)?;
+    staged.swap()?;
+    prune_backups(app, &backup, &id);
+    println!("Installed {}; previous version kept at {}", ver.0, backup.display());
+    Ok(ver.0)
+}
+
+fn save_backup(app: &Path, backup: &Path, id: &str) -> Result<(), String> {
+    let dir = backup.parent().unwrap_or(Path::new("/"));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    room_for(app, dir)?;
+    // Under its final name only when complete: half a backup must never be restored.
+    let part = backup.with_extension("app.partial");
+    if part.exists() {
+        remove(&part, false)?;
+    }
+    let copy = ["ditto", "--clone", &app.to_string_lossy(), &part.to_string_lossy()];
+    if let Err(e) = run(&copy).or_else(|e| if needs_root(app) { run_maybe_sudo(&copy, true) } else { Err(e) }) {
+        let _ = remove(&part, false);
+        return Err(format!("could not back up the installed version: {e}"));
     }
     if backup.exists() {
-        remove(&backup, false)?;
+        if plist(backup, "CFBundleIdentifier").as_deref() == Some(id) {
+            remove(backup, false)?;
+        } else {
+            // Another app with the same name, or unreadable: not ours to delete.
+            std::fs::rename(backup, backup.with_extension(format!("app.{}", crate::history::new_id()))).map_err(|e| e.to_string())?;
+        }
     }
-    let root = needs_root(app);
-    // Previous version → backup (copy, so a failure below never leaves the app missing).
-    run_maybe_sudo(&["ditto", &app.to_string_lossy(), &backup.to_string_lossy()], false).or_else(|_| run_maybe_sudo(&["ditto", &app.to_string_lossy(), &backup.to_string_lossy()], true))?;
-    // Replace atomically-ish: new bundle next to the old one, then swap.
-    let staged = app.with_extension("app.upkeep-new");
-    run_maybe_sudo(&["ditto", &new.to_string_lossy(), &staged.to_string_lossy()], root)?;
-    let old_tmp = app.with_extension("app.upkeep-old");
-    run_maybe_sudo(&["mv", &app.to_string_lossy(), &old_tmp.to_string_lossy()], root)?;
-    if let Err(e) = run_maybe_sudo(&["mv", &staged.to_string_lossy(), &app.to_string_lossy()], root) {
-        let _ = run_maybe_sudo(&["mv", &old_tmp.to_string_lossy(), &app.to_string_lossy()], root);
-        return Err(e);
-    }
-    remove(&old_tmp, root)?;
-    prune_backups(app, &backup, &id);
-    println!("Installed {new_ver}; previous version kept at {}", backup.display());
-    Ok(new_ver)
+    std::fs::rename(&part, backup).map_err(|e| format!("{}: {e}", backup.display()))
 }
 
 /// Keep only the newest backup per app: targeted, not a full software archive.
@@ -227,19 +469,27 @@ fn prune_backups(app: &Path, keep: &Path, id: &str) {
 
 /// Rollback: put the backed-up bundle back in place.
 pub fn restore(backup: &str, app: &str) -> Result<String, String> {
+    restore_with(&SystemRunner::new(), backup, app)
+}
+
+fn restore_with(r: &dyn Runner, backup: &str, app: &str) -> Result<String, String> {
+    prepare(app)?;
     let (backup, app) = (Path::new(backup), Path::new(app));
     if !backup.exists() {
         return Err(format!("no backup at {}", backup.display()));
     }
-    let root = needs_root(app);
-    let old_tmp = app.with_extension("app.upkeep-old");
-    run_maybe_sudo(&["mv", &app.to_string_lossy(), &old_tmp.to_string_lossy()], root)?;
-    if let Err(e) = run_maybe_sudo(&["ditto", &backup.to_string_lossy(), &app.to_string_lossy()], root) {
-        let _ = run_maybe_sudo(&["mv", &old_tmp.to_string_lossy(), &app.to_string_lossy()], root);
-        return Err(e);
+    // A damaged app may have no readable id: that is what a rollback is for.
+    let id = |p: &Path| plist(p, "CFBundleIdentifier");
+    if id(app).is_some_and(|i| id(backup) != Some(i)) {
+        return Err(format!("{} is a backup of another app", backup.display()));
     }
-    remove(&old_tmp, root)?;
-    let v = plist(app, "CFBundleShortVersionString").unwrap_or_default();
+    let staged = Staged::copy(backup, app)?;
+    if staged.root {
+        // Any process of the user can write to the backup folder: don't let root install just anything.
+        verify(r, &staged.new, &team_id(r, app).ok_or("installed app is not signed by a developer")?)?;
+    }
+    staged.swap()?;
+    let v = versions(app).0;
     println!("Restored {} {v}", app.display());
     Ok(v)
 }
@@ -247,12 +497,220 @@ pub fn restore(backup: &str, app: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shell::RunResult;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    /// Empty folder removed at the end of the test.
+    struct Tmp(PathBuf);
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = remove(&self.0, false);
+        }
+    }
+    fn tmp() -> Tmp {
+        let d = std::env::temp_dir().join(format!("upkeep-apptest-{}-{}", std::process::id(), crate::history::new_id()));
+        std::fs::create_dir_all(&d).unwrap();
+        Tmp(d)
+    }
+
+    fn bundle(app: &Path, id: &str, short: &str, build: &str) {
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        let xml = [("CFBundleIdentifier", id), ("CFBundleShortVersionString", short), ("CFBundleVersion", build), ("CFBundleExecutable", "run")].map(|(k, v)| format!("<key>{k}</key><string>{v}</string>")).join("");
+        std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{xml}</dict></plist>")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/run"), "#!/bin/sh\nread x\n").unwrap();
+        run(&["chmod", "+x", &app.join("Contents/MacOS/run").to_string_lossy()]).unwrap();
+    }
+
+    /// Plays codesign and spctl: the installed app is signed by TEAM1.
+    #[derive(Default)]
+    struct Signer {
+        new_team: &'static str,
+        /// Fails with this message the command that starts like this.
+        fail: Option<(&'static str, &'static str)>,
+        calls: Mutex<Vec<String>>,
+    }
+    impl Runner for Signer {
+        fn run(&self, argv: &[&str], _: &RunOpts) -> RunResult {
+            let cmd = argv.join(" ");
+            self.calls.lock().unwrap().push(cmd.clone());
+            if let Some((_, e)) = self.fail.filter(|(c, _)| cmd.starts_with(c)) {
+                return RunResult::fail(1, e);
+            }
+            let team = if cmd.contains(".app.upkeep-new/") { self.new_team } else { "TEAM1" };
+            RunResult { err: format!("Identifier=x\nTeamIdentifier={team}\n"), ..Default::default() }
+        }
+        fn which(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    type Requests = std::sync::Arc<Mutex<Vec<String>>>;
+
+    /// Serves `body` with an ETag; the first `drops` answers stop halfway.
+    fn serve(body: Vec<u8>, etag: &'static str, mut drops: usize) -> (String, Requests) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, seen) = (format!("http://{}/new.zip", l.local_addr().unwrap()), Requests::default());
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let (mut req, mut b) = (vec![], [0u8; 1]);
+                while !req.ends_with(b"\r\n\r\n") && c.read(&mut b).unwrap_or(0) > 0 {
+                    req.push(b[0]);
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let header = |k: &str| req.lines().find_map(|l| l.strip_prefix(k)).map(str::to_string);
+                let from = header("Range: bytes=").filter(|_| header("If-Range: ").as_deref() == Some(etag)).map_or(0, |r| r.trim_end_matches('-').parse().unwrap());
+                log.lock().unwrap().push(req.clone());
+                let rest = &body[from..];
+                let status = if from > 0 { format!("206 Partial Content\r\nContent-Range: bytes {from}-{}/{}", body.len() - 1, body.len()) } else { "200 OK".into() };
+                let _ = write!(c, "HTTP/1.1 {status}\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
+                let n = if drops > 0 { rest.len() / 2 } else { rest.len() };
+                drops = drops.saturating_sub(1);
+                let _ = c.write_all(&rest[..n]);
+            }
+        });
+        (url, seen)
+    }
+
+    /// An installed Foo 1.0 and a server with a zip of Foo at `version`.
+    fn setup(id: &str, version: &str) -> (Tmp, PathBuf, String) {
+        let t = tmp();
+        let app = t.0.join("Apps/Foo.app");
+        bundle(&app, id, "1.0", "1");
+        let new = t.0.join("new/Foo.app");
+        bundle(&new, id, version, "2");
+        let zip = t.0.join("new.zip");
+        run(&["ditto", "-c", "-k", "--keepParent", &new.to_string_lossy(), &zip.to_string_lossy()]).unwrap();
+        let (url, _) = serve(std::fs::read(&zip).unwrap(), "\"a\"", 0);
+        (t, app, url)
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    }
+
+    fn untouched(app: &Path) -> bool {
+        versions(app).0 == "1.0" && names(app.parent().unwrap()) == ["Foo.app"]
+    }
 
     #[test]
     fn refuses_plain_http_and_unsigned_apps() {
         assert!(install("/nonexistent.app", "http://x/y.zip", true).unwrap_err().contains("HTTPS"));
         assert!(!install("/nonexistent.app", "cask:foo", true).unwrap_err().contains("HTTPS"));
         assert!(install("/nonexistent.app", "https://x/y.zip", true).is_err());
+    }
+
+    #[test]
+    fn installs_checks_the_staged_copy_and_restores() {
+        let (_t, app, url) = setup("test.install", "2.0");
+        let s = Signer { new_team: "TEAM1", ..Default::default() };
+        let path = app.to_string_lossy();
+        assert_eq!(install_with(&s, &path, &url, false).unwrap(), "2.0");
+        assert_eq!(versions(&app).0, "2.0");
+        assert_eq!(names(app.parent().unwrap()), ["Foo.app"], "nothing left behind");
+        let calls = s.calls.lock().unwrap().clone();
+        let at = |c: &str| calls.iter().position(|x| x.starts_with(c) && x.ends_with("Foo.app.upkeep-new/Foo.app")).unwrap();
+        assert!(at("spctl --assess --type execute") < at("codesign --verify --deep --strict -R =anchor apple generic and "));
+        assert!(calls[at("codesign --verify")].contains(r#"certificate leaf[subject.OU] = "TEAM1" and notarized"#));
+
+        let backup = backup_path(&path, "1.0");
+        assert_eq!(versions(&backup).0, "1.0");
+        assert_eq!(restore_with(&s, &backup.to_string_lossy(), &path).unwrap(), "1.0");
+        assert!(untouched(&app) && backup.exists());
+    }
+
+    #[test]
+    fn installs_from_a_disk_image_left_mounted_by_an_interrupted_run() {
+        let (t, app, _) = setup("test.image", "2.0");
+        let dmg = t.0.join("new.dmg");
+        run(&["hdiutil", "create", "-quiet", "-srcfolder", &t.0.join("new").to_string_lossy(), &dmg.to_string_lossy()]).unwrap();
+        let work = Work::open(&app).unwrap().dir.clone();
+        let mnt = work.join("mnt");
+        std::fs::create_dir_all(&work).unwrap();
+        run(&["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", &mnt.to_string_lossy(), &dmg.to_string_lossy()]).unwrap();
+        let (url, _) = serve(std::fs::read(&dmg).unwrap(), "\"a\"", 0);
+        let s = Signer { new_team: "TEAM1", ..Default::default() };
+        assert_eq!(install_with(&s, &app.to_string_lossy(), &url, false).unwrap(), "2.0");
+        assert!(!work.exists() && names(app.parent().unwrap()) == ["Foo.app"]);
+    }
+
+    #[test]
+    fn a_failed_check_leaves_the_old_app_untouched() {
+        let cases = [
+            ("TEAM2", None, "2.0", "Team ID mismatch"),
+            ("not set", None, "2.0", "not signed"),
+            ("TEAM1", Some(("codesign --verify", "invalid signature")), "2.0", "invalid signature"),
+            ("TEAM1", Some(("spctl", "rejected")), "2.0", "Gatekeeper rejected"),
+            ("TEAM1", None, "0.9", "not newer"),
+        ];
+        for (new_team, fail, version, error) in cases {
+            let (_t, app, url) = setup("test.refused", version);
+            let s = Signer { new_team, fail, ..Default::default() };
+            let e = install_with(&s, &app.to_string_lossy(), &url, false).unwrap_err();
+            assert!(e.contains(error), "{e}");
+            assert!(untouched(&app));
+            assert!(!Work::open(&app).unwrap().dir.join("download").exists(), "a refused download is not reused");
+        }
+    }
+
+    #[test]
+    fn does_not_replace_an_app_opened_during_the_update() {
+        let t = tmp();
+        let app = t.0.join("Note++ (2).app");
+        bundle(&app, "test.open", "1.0", "1");
+        closed(&app).unwrap();
+        let mut child = Command::new(app.join("Contents/MacOS/run")).stdin(Stdio::piped()).spawn().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let new = t.0.join("new.app");
+        bundle(&new, "test.open", "2.0", "2");
+        let e = Staged::copy(&new, &app).unwrap().swap().unwrap_err();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(e.contains("is open"), "{e}");
+        assert_eq!((versions(&app).0.as_str(), names(&t.0)), ("1.0", vec!["Note++ (2).app".to_string(), "new.app".to_string()]));
+    }
+
+    #[test]
+    fn a_failed_swap_or_backup_keeps_the_old_app() {
+        let (t, app, _) = setup("test.swap", "2.0");
+        // The staged copy vanishes after its checks: the second rename fails.
+        let staged = Staged::copy(&t.0.join("new/Foo.app"), &app).unwrap();
+        remove(&staged.new, false).unwrap();
+        assert!(staged.swap().unwrap_err().contains("could not replace"));
+        assert!(untouched(&app));
+        std::fs::write(t.0.join("file"), "").unwrap();
+        assert!(save_backup(&app, &t.0.join("file/Foo-1.0.app"), "test.swap").is_err());
+        assert!(untouched(&app));
+    }
+
+    #[test]
+    fn recovers_interrupted_updates() {
+        let t = tmp();
+        let dirs = [t.0.to_string_lossy().into_owned()];
+        // Stopped between the two renames, in a vendor folder.
+        let app = t.0.join("Vendor 1.2/Foo.app");
+        let (new, old) = leftovers(&app);
+        bundle(&old, "test.foo", "1.0", "1");
+        bundle(&new.join("Foo.app"), "test.foo", "2.0", "2");
+        assert!(recover(&dirs, false)[0].contains("put back"));
+        assert!(untouched(&app));
+        // Stopped after the swap.
+        bundle(&old, "test.foo", "0.9", "1");
+        run(&["codesign", "-s", "-", &app.to_string_lossy()]).unwrap();
+        assert!(recover(&dirs, false).is_empty() && untouched(&app));
+        // A damaged app: the other copy may be the only good one.
+        bundle(&old, "test.foo", "0.9", "1");
+        std::fs::write(app.join("Contents/Info.plist"), "").unwrap();
+        assert!(recover(&dirs, false)[0].contains("damaged") && old.exists());
+        assert!(prepare(&app.to_string_lossy()).unwrap_err().contains("interrupted"));
+        // Only an unchecked copy is left: keep it, don't install it.
+        remove(&app, false).unwrap();
+        remove(&old, false).unwrap();
+        bundle(&new.join("Foo.app"), "test.foo", "2.0", "2");
+        assert!(recover(&dirs, false)[0].contains("missing") && new.exists() && !app.exists());
     }
 
     #[test]
@@ -266,12 +724,12 @@ mod tests {
         assert!(n(("1.1", ""), ("1.0", "7")) && !n(("1.0", ""), ("1.0", "7")));
     }
 
-    fn bundle(app: &Path, id: &str, short: &str, build: &str) {
-        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
-        let xml = [("CFBundleIdentifier", id), ("CFBundleShortVersionString", short), ("CFBundleVersion", build), ("CFBundleExecutable", "run")].map(|(k, v)| format!("<key>{k}</key><string>{v}</string>")).join("");
-        std::fs::write(app.join("Contents/Info.plist"), format!("<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>{xml}</dict></plist>")).unwrap();
-        std::fs::write(app.join("Contents/MacOS/run"), "#!/bin/sh\nread x\n").unwrap();
-        run(&["chmod", "+x", &app.join("Contents/MacOS/run").to_string_lossy()]).unwrap();
+    #[test]
+    fn refuses_a_copy_that_does_not_fit() {
+        let t = tmp();
+        std::fs::write(t.0.join("x"), "data").unwrap();
+        assert!(room_for(&t.0, Path::new("/dev")).unwrap_err().contains("not enough disk space"));
+        room_for(&t.0, &t.0).unwrap();
     }
 
     #[test]
@@ -286,5 +744,28 @@ mod tests {
         prune_backups(Path::new("/Applications/Pru.app"), &b("Pru", "2.0"), "test.pru");
         let left = all.map(|(name, v, _)| b(name, v).exists());
         assert_eq!((left, b("Pru", "unknown").exists()), ([false, false, true, true, true], true));
+
+        // Same name, other app: moved aside, never deleted.
+        let t = tmp();
+        let app = t.0.join("Pru.app");
+        bundle(&app, "test.other", "2.0", "1");
+        save_backup(&app, &b("Pru", "2.0"), "test.other").unwrap();
+        assert_eq!(plist(&b("Pru", "2.0"), "CFBundleIdentifier").as_deref(), Some("test.other"));
+        assert_eq!(names(&config::root().join("backups")).iter().filter(|n| n.starts_with("Pru-2.0.app")).count(), 2);
+    }
+
+    /// The root script, run as this user on a hostile copy.
+    #[test]
+    fn root_copy_loses_setuid_and_shared_write_bits() {
+        let t = tmp();
+        let (src, dir) = (t.0.join("Foo.app"), t.0.join("staged"));
+        bundle(&src, "test.root", "1.0", "1");
+        run(&["chmod", "-R", "6777", &src.to_string_lossy()]).unwrap();
+        let me = format!("{}:{}", unsafe { libc::getuid() }, unsafe { libc::getgid() });
+        let to = dir.join("Foo.app");
+        run(&["/bin/sh", "-c", STAGE_AS_ROOT, "sh", &src.to_string_lossy(), &dir.to_string_lossy(), &to.to_string_lossy(), &me]).unwrap();
+        for p in [&to, &to.join("Contents/MacOS/run")] {
+            assert_eq!(p.metadata().unwrap().mode() & 0o7777, 0o755);
+        }
     }
 }
