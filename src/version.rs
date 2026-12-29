@@ -17,18 +17,70 @@ pub fn parts(v: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Pre-release words, earliest stage first. Letters alone count only Python style, between digits
+/// (`2.0b1`): `1.1.1a` (OpenSSL) and `27B50` (Apple build) are not pre-releases.
+const STAGES: [&[&str]; 5] = [&["dev", "nightly", "canary", "snapshot", "next"], &["alpha", "a"], &["beta", "b"], &["pre", "preview", "prerelease"], &["rc"]];
+
+/// Release numbers, stage (`STAGES.len()` = final) with its numbers, build number of `1.0 (100)`.
+fn split(v: &str) -> (Vec<u64>, usize, Vec<u64>, Vec<u64>) {
+    let (main, build) = v.split_once(" (").unwrap_or((v, ""));
+    let b = main.as_bytes();
+    // Past `+` and `,` come build metadata and cask hashes: letters there say nothing about the stage.
+    let end = main.find(['+', ',']).unwrap_or(main.len());
+    let mut i = 0;
+    while i < end {
+        let start = i;
+        while i < end && b[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        if i == start {
+            i += 1;
+            continue;
+        }
+        let word = &main[start..i];
+        let single = || {
+            let before = main[..start].trim_end_matches(|c: char| c.is_ascii_digit());
+            let after = main[i..].trim_start_matches(|c: char| c.is_ascii_digit());
+            let edge = |c: Option<char>| !c.is_some_and(|c| c.is_ascii_alphanumeric());
+            before.len() < start && after.len() < main.len() - i && edge(before.chars().next_back()) && edge(after.chars().next())
+        };
+        let stage = if word.len() == 1 { word.to_string() } else { word.to_ascii_lowercase() };
+        if let Some(n) = STAGES.iter().position(|s| s.contains(&stage.as_str()))
+            && b[..start].iter().any(u8::is_ascii_digit) && (word.len() > 1 || single()) {
+                return (parts(&main[..start]), n, parts(&main[i..]), parts(build));
+            }
+    }
+    (parts(main), STAGES.len(), vec![], parts(build))
+}
+
+/// Missing components are zeros: 2.0 = 2.0.0.
+fn compare_parts(a: &[u64], b: &[u64]) -> Ordering {
+    let at = |v: &[u64], i: usize| v.get(i).copied().unwrap_or(0);
+    (0..a.len().max(b.len())).map(|i| at(a, i).cmp(&at(b, i))).find(|o| o.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// An app's visible version and build number in one string `compare` understands: "1.0 (100)".
+#[allow(dead_code)]
+pub fn with_build(short: &str, build: &str) -> String {
+    if build.is_empty() { short.to_string() } else { format!("{short} ({build})") }
+}
+
+/// `1.0-beta2` < `1.0-beta10` < `1.0-rc1` < `1.0` < `1.0_1`.
+/// Apps (`with_build`): the visible version decides; the build settles a tie, or a version that
+/// isn't plain numbers. Build first would refuse 2.0 (5) over 1.9 (1234). A build only one side
+/// has says nothing.
 pub fn compare(a: &str, b: &str) -> Ordering {
-    let (pa, pb) = (parts(a), parts(b));
-    if pa.is_empty() && pb.is_empty() {
+    let ((ra, sa, na, ba), (rb, sb, nb, bb)) = (split(a), split(b));
+    if parts(a).is_empty() && parts(b).is_empty() {
         return a.cmp(b);
     }
-    for i in 0..pa.len().max(pb.len()) {
-        let (x, y) = (pa.get(i).unwrap_or(&0), pb.get(i).unwrap_or(&0));
-        if x != y {
-            return x.cmp(y);
-        }
+    let shown = compare_parts(&ra, &rb).then(sa.cmp(&sb)).then(compare_parts(&na, &nb));
+    if ba.is_empty() || bb.is_empty() {
+        return shown;
     }
-    Ordering::Equal
+    let plain = |v: &str| v.split(" (").next().is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    let build = compare_parts(&ba, &bb);
+    if plain(a) && plain(b) { shown.then(build) } else { build }
 }
 
 pub fn is_newer(candidate: &str, than: &str) -> bool {
@@ -36,8 +88,8 @@ pub fn is_newer(candidate: &str, than: &str) -> bool {
 }
 
 pub fn bump(from: &str, to: &str) -> Bump {
-    let (a, b) = (parts(from), parts(to));
-    if a.is_empty() || b.is_empty() {
+    let (a, b) = (split(from).0, split(to).0);
+    if parts(from).is_empty() || parts(to).is_empty() {
         return if from == to { Bump::None } else { Bump::Unknown };
     }
     for i in 0..a.len().max(b.len()) {
@@ -49,7 +101,8 @@ pub fn bump(from: &str, to: &str) -> Bump {
             };
         }
     }
-    Bump::None
+    // Same release: only the pre-release stage or the build changes.
+    if compare(from, to).is_eq() { Bump::None } else { Bump::Patch }
 }
 
 /// First dotted version in a `--version` line: "git version 2.50.1 (Apple Git-155)" -> "2.50.1".
@@ -87,11 +140,50 @@ mod tests {
     }
 
     #[test]
+    fn orders_pre_releases_before_the_release() {
+        for w in [
+            &["5.0.0-alpha", "5.0.0-beta.1", "5.0.0-beta.2", "5.0.0-rc.1", "5.0.0", "5.0.1-beta.1", "5.0.1"][..],
+            &["1.0.dev3", "1.0a1", "1.0b2", "1.0beta10", "1.0rc1", "1.0", "1.0.post1"],
+            &["10.0.0-preview.7", "10.0.0-RC.1", "10.0.0"],
+            &["0.9", "1.0-SNAPSHOT", "1.0"],
+            // Not pre-releases: letter patches, Apple builds, revisions, dates, build numbers.
+            &["1.1.1", "1.1.1.1"],
+            &["27A50", "27B51"],
+            &["78.3", "78.3_1", "78.3_2"],
+            &["2026-08-13", "2026-12-01"],
+            &["1.0", "1.0-1", "1.0-2"],
+            &["1.0.0+5", "1.0.0+6"],
+            &["1.0 (100)", "1.0 (101)", "1.0.1 (1)"],
+        ] {
+            for i in 0..w.len() {
+                for j in 0..w.len() {
+                    assert_eq!(compare(w[i], w[j]), i.cmp(&j), "{} vs {}", w[i], w[j]);
+                }
+            }
+        }
+        assert_eq!(compare("1.1.1a", "1.1.1"), Ordering::Equal, "an OpenSSL patch letter is not an alpha");
+        assert_eq!(compare("1.0.0+beta.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare("4.1,3a5", "4.1,2b7"), Ordering::Greater, "cask hashes are not stages");
+    }
+
+    #[test]
+    fn apps_compare_visible_version_then_build() {
+        let n = |a: (&str, &str), b: (&str, &str)| is_newer(&with_build(a.0, a.1), &with_build(b.0, b.1));
+        assert!(n(("1.0", "101"), ("1.0", "100")) && !n(("1.0", "100"), ("1.0", "100")) && !n(("1.0", "99"), ("1.0", "100")));
+        assert!(n(("2.0", "5"), ("1.9", "1234")) && !n(("1.9", "1234"), ("2.0", "5")), "another build scheme");
+        assert!(n(("1.0", "105"), ("1.0-beta2", "100")) && !n(("1.0-beta2", "100"), ("1.0", "105")), "not plain numbers");
+        assert!(n(("1.1", ""), ("1.0", "7")) && !n(("1.0", ""), ("1.0", "7")) && !n(("1.0", "7"), ("1.0", "")));
+    }
+
+    #[test]
     fn classifies_bumps() {
         assert_eq!(bump("1.2.3", "2.0.0"), Bump::Major);
         assert_eq!(bump("3.12.1", "3.13.0"), Bump::Minor);
         assert_eq!(bump("1.4.7", "1.4.8"), Bump::Patch);
         assert_eq!(bump("78.3", "78.3_1"), Bump::Patch);
+        assert_eq!(bump("5.0.0-beta.1", "5.0.0"), Bump::Patch);
+        assert_eq!(bump("1.0 (100)", "1.0 (101)"), Bump::Patch);
+        assert_eq!(bump("1.9-beta.1", "2.0"), Bump::Major);
         assert_eq!(bump("latest", "nightly"), Bump::Unknown);
         assert_eq!(bump("1.0", "1.0"), Bump::None);
     }
