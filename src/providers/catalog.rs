@@ -1,7 +1,8 @@
 //! Index of the public Homebrew cask catalog (formulae.brew.sh/api/cask.json): which cask ships
 //! which `.app`, and its current version. Lets Upkeep find updates for apps installed by hand.
-//! Refreshed at most once a day; only the small index is kept on disk.
+//! Checked at most once an hour, downloaded only when it changed; only the small index is kept on disk.
 
+use super::{mark, recent};
 use crate::config;
 use crate::shell::Ctx;
 use serde::{Deserialize, Serialize};
@@ -10,7 +11,10 @@ use serde_json::Value;
 const URL: &str = "https://formulae.brew.sh/api/cask.json";
 const FILE: &str = "cask-index.json";
 /// Bump when `Entry` changes meaning: older caches are rebuilt instead of trusted.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
+/// Set when the server last confirmed or replaced the index.
+pub const CHECKED: &str = "cask-index-checked";
+const CHECK_SECS: u64 = 3600;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -23,13 +27,16 @@ pub struct Entry {
     pub ids: Vec<String>,
     /// Installs through a .pkg: needs an administrator password.
     pub pkg: bool,
+    /// Oldest macOS it runs on ("" = any).
+    pub min_os: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Cache {
     #[serde(default)]
     format: u32,
-    date: u64,
+    /// `Last-Modified` of the downloaded catalog, sent back as it came.
+    modified: String,
     entries: Vec<Entry>,
 }
 
@@ -41,6 +48,8 @@ struct Raw {
     artifacts: Vec<Value>,
     #[serde(default)]
     disabled: bool,
+    #[serde(default)]
+    depends_on: Value,
 }
 
 /// All strings at any depth (zap/uninstall stanzas nest arrays and objects).
@@ -65,6 +74,12 @@ pub fn parse(json: &str) -> Result<Vec<Entry>, String> {
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| format!("cask catalog: bad JSON: {e}"))?;
     let mut out = vec![];
     for c in raw.into_iter().filter(|c| !c.disabled && c.version != "latest") {
+        // {"macos": {">=": ["12"]}, "arch": [{"type": "arm", "bits": 64}]}; "==" lists every version, oldest first.
+        let min_os = c.depends_on["macos"].as_object().and_then(|m| m.values().next()).and_then(|v| v[0].as_str()).unwrap_or("").to_string();
+        let mine = if cfg!(target_arch = "aarch64") { "arm" } else { "intel" };
+        if c.depends_on["arch"].as_array().is_some_and(|a| !a.iter().any(|x| x["type"] == mine)) {
+            continue;
+        }
         let pkg = c.artifacts.iter().any(|a| a.get("pkg").is_some() || a.get("installer").is_some());
         // Every reverse-DNS token the cask mentions (quit ids, ~/Library/Preferences/<id>.plist…):
         // evidence of which app it really is.
@@ -87,29 +102,46 @@ pub fn parse(json: &str) -> Result<Vec<Entry>, String> {
             names.extend(spec.as_array().and_then(|v| v.iter().find_map(|x| x.get("target").and_then(Value::as_str))).map(String::from));
             for app in names.into_iter().filter(|s| s.ends_with(".app")) {
                 let app = app.rsplit('/').next().unwrap_or(&app).to_string();
-                out.push(Entry { app, token: c.token.clone(), version: version.clone(), ids: ids.clone(), pkg });
+                out.push(Entry { app, token: c.token.clone(), version: version.clone(), ids: ids.clone(), pkg, min_os: min_os.clone() });
             }
         }
     }
     Ok(out)
 }
 
-/// Cached index; refreshed when older than a day. A stale index beats none if the network fails.
-pub fn load(ctx: &Ctx) -> Result<Vec<Entry>, String> {
-    let cached: Option<Cache> = std::fs::read_to_string(config::path(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok());
-    if let Some(c) = &cached
-        && c.format == FORMAT && config::now().saturating_sub(c.date) < 86_400 {
-            return Ok(c.entries.clone());
-        }
-    let fresh = ctx.out(&["curl", "-fsSL", "--compressed", "--proto", "=https", "--max-time", "90", URL], 100).ok_or_else(|| "could not download the Homebrew cask catalog".to_string()).and_then(|s| parse(&s));
-    match (fresh, cached) {
-        (Ok(entries), _) => {
-            let _ = config::write_atomic(FILE, &serde_json::to_string(&Cache { format: FORMAT, date: config::now(), entries: entries.clone() }).unwrap());
-            Ok(entries)
-        }
-        (Err(_), Some(c)) => Ok(c.entries),
-        (Err(e), None) => Err(e),
+/// The index, and what went wrong refreshing it. A stale index beats none if the network fails.
+pub fn load(ctx: &Ctx) -> (Vec<Entry>, Option<String>) {
+    let cached: Option<Cache> = std::fs::read_to_string(config::path(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).filter(|c: &Cache| c.format == FORMAT);
+    let (known, since) = cached.map(|c| (Some(c.entries), format!("If-Modified-Since: {}", c.modified))).unwrap_or_default();
+    match known {
+        Some(entries) if recent(CHECKED, CHECK_SECS) => (entries, None),
+        known => match download(ctx, &since) {
+            Ok(fresh) => {
+                mark(CHECKED);
+                (fresh.or(known).unwrap_or_default(), None)
+            }
+            Err(e) if known.is_some() => (known.unwrap_or_default(), Some(format!("{e}; using the copy from the last successful check"))),
+            Err(e) => (vec![], Some(e)),
+        },
     }
+}
+
+/// None = not modified since the copy we have.
+fn download(ctx: &Ctx, since: &str) -> Result<Option<Vec<Entry>>, String> {
+    let mut cmd = vec!["curl", "-fsSL", "--compressed", "--proto", "=https", "--max-time", "90", "-w", "\n%{http_code} %header{last-modified}"];
+    if !since.is_empty() {
+        cmd.extend(["-H", since]);
+    }
+    cmd.push(URL);
+    let out = ctx.out(&cmd, 100).ok_or("could not download the Homebrew cask catalog")?;
+    let (body, status) = out.trim_end().rsplit_once('\n').ok_or("cask catalog: unexpected answer")?;
+    let (code, modified) = status.split_once(' ').unwrap_or((status, ""));
+    if code == "304" && !since.is_empty() {
+        return Ok(None);
+    }
+    let entries = parse(body)?;
+    config::write_atomic(FILE, &serde_json::to_string(&Cache { format: FORMAT, modified: modified.into(), entries: entries.clone() }).unwrap())?;
+    Ok(Some(entries))
 }
 
 /// Cask for an installed bundle: one that mentions this bundle id wins; casks that mention
@@ -141,6 +173,43 @@ mod tests {
       {"token": "old", "version": "1", "disabled": true, "artifacts": [{"app": ["Old.app"]}]},
       {"token": "renamed", "version": "2", "artifacts": [{"app": ["Thing.app", {"target": "Renamed Thing.app"}]}]}
     ]"#;
+
+    #[test]
+    fn downloads_only_when_changed_and_never_fails_silently() {
+        use crate::shell::mock::{MockRunner, ctx};
+        let first = format!("curl -fsSL --compressed --proto =https --max-time 90 -w \n%{{http_code}} %header{{last-modified}} {URL}");
+        let again = first.replace(URL, &format!("-H If-Modified-Since: Tue, 29 Dec 2026 22:33:21 GMT {URL}"));
+        let c = ctx(MockRunner::new(&["curl"])
+            .on(&first, 6, "")
+            .on(&first, 0, &format!("{JSON}\n200 Tue, 29 Dec 2026 22:33:21 GMT\n"))
+            .on(&again, 0, "\n304 \n")
+            .on(&again, 6, "")
+            .on(&again, 0, "[{\"token\": \"new\", \"version\": \"3\", \"artifacts\": [{\"app\": [\"New.app\"]}]}]\n200 Wed, 30 Dec 2026 10:00:00 GMT\n"));
+        let load = |expire: bool| {
+            if expire {
+                super::super::unmark(CHECKED);
+            }
+            let (entries, problem) = load(&c);
+            (entries.len(), problem.is_some())
+        };
+        let n = parse(JSON).unwrap().len();
+        let _ = std::fs::remove_file(config::path(FILE));
+        assert_eq!(load(true), (0, true), "no network, no copy");
+        assert_eq!(load(false), (n, false), "downloaded");
+        assert_eq!(load(false), (n, false), "just checked: a request here would get the 304 and use it up");
+        assert_eq!(load(true), (n, false), "not modified");
+        assert_eq!(load(true), (n, true), "no network: the copy, and a warning");
+        assert_eq!(load(true), (1, false), "changed");
+    }
+
+    #[test]
+    fn requirements_are_read() {
+        let arch = |t: &str| format!(r#"[{{"token": "a", "version": "1", "depends_on": {{"macos": {{">=": ["13"]}}, "arch": [{{"type": "{t}", "bits": 64}}]}}, "artifacts": [{{"app": ["A.app"]}}]}}]"#);
+        let (arm, intel) = (parse(&arch("arm")).unwrap(), parse(&arch("intel")).unwrap());
+        assert_eq!((arm.len(), intel.len()), if cfg!(target_arch = "aarch64") { (1, 0) } else { (0, 1) });
+        assert_eq!(arm.iter().chain(&intel).next().unwrap().min_os, "13");
+        assert!(parse(JSON).unwrap().iter().all(|e| e.min_os.is_empty()));
+    }
 
     #[test]
     fn parses_and_disambiguates() {

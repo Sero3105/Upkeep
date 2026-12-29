@@ -6,7 +6,7 @@
 //! Team ID (same developer as the installed app) and Gatekeeper before replacing anything.
 
 use super::catalog::{self, Entry};
-use super::{Provider, plist_strings, unescape_xml};
+use super::{Provider, plist_strings, unescape_xml, unmark};
 use crate::model::*;
 use crate::shell::Ctx;
 use crate::version;
@@ -29,7 +29,7 @@ struct App {
     source: &'static str,
 }
 
-/// Newest stable appcast item.
+/// Newest stable appcast item this Mac can install.
 #[derive(Debug, PartialEq)]
 pub struct Cast {
     pub build: String,
@@ -56,21 +56,23 @@ impl Provider for Apps {
         let apps = find_apps(ctx);
         let online = ctx.config.check_appcasts;
         let idx = if online && ctx.has("brew") {
-            catalog::load(ctx).unwrap_or_else(|e| {
-                res.warnings.push(e);
-                vec![]
-            })
+            let (idx, problem) = catalog::load(ctx);
+            res.warnings.extend(problem);
+            idx
         } else {
             vec![]
         };
-        // Appcast checks hit the network: run them concurrently.
-        let casts: Vec<Option<Cast>> = std::thread::scope(|s| {
+        let os = ctx.out(&["sw_vers", "-productVersion"], 10).unwrap_or_default().trim().to_string();
+        let os = os.as_str();
+        // Appcast checks hit the network: run them concurrently. None = no feed read, Some(None) = nothing for this Mac.
+        let casts: Vec<Option<Option<Cast>>> = std::thread::scope(|s| {
             let hs: Vec<_> = apps
                 .iter()
                 .map(|a| {
                     s.spawn(move || {
                         let feed = a.feed.as_deref().filter(|f| f.starts_with("https://") && online)?;
-                        latest_from_appcast(&ctx.out(&["curl", "-fsSL", "--proto", "=https", "--max-time", "10", feed], 15)?)
+                        let xml = ctx.out(&["curl", "-fsSL", "--proto", "=https", "--max-time", "10", feed], 15)?;
+                        xml.contains("<item").then(|| latest_from_appcast(&xml, os, &a.build))
                     })
                 })
                 .collect();
@@ -87,7 +89,10 @@ impl Provider for Apps {
             let entry = catalog::lookup(&idx, &a.file, &a.id);
             let owned_cask = entry.filter(|e| CASKROOMS.iter().any(|r| Path::new(r).join(&e.token).is_dir()));
             let microsoft = ms && MAU_APPS.contains(&a.id.as_str());
-            let (update, how) = plan_update(a, cast, entry, owned_cask.is_some(), microsoft, &exe);
+            let (update, how) = plan_update(a, cast, entry, owned_cask.is_some(), microsoft, os, &exe);
+            if online && how.as_deref() == Some(FEED_SILENT) {
+                res.warnings.push(format!("{}: its update feed did not answer", a.name));
+            }
             res.installed.push(Installed {
                 name: a.name.clone(),
                 version: a.short.clone(),
@@ -111,18 +116,24 @@ impl Provider for Apps {
         Ok(res)
     }
 
+    fn expire(&self) {
+        unmark(catalog::CHECKED);
+    }
+
+    /// With the build, "2.0 (200)": the only thing that changes in some updates.
     fn installed_version(&self, ctx: &Ctx, name: &str) -> Option<String> {
         let file = format!("{name}.app");
-        find_apps(ctx).into_iter().find(|a| a.file == file).map(|a| a.short)
+        find_apps(ctx).into_iter().find(|a| a.file == file).map(|a| version::with_build(&a.short, &a.build))
     }
 }
 
+const FEED_SILENT: &str = "update not verifiable: its update feed was not read";
+
 /// Which channel updates this app, and the note shown when none can be checked.
-fn plan_update(a: &App, cast: Option<Cast>, entry: Option<&Entry>, cask_owned: bool, microsoft: bool, exe: &str) -> (Option<Update>, Option<String>) {
+fn plan_update(a: &App, cast: Option<Option<Cast>>, entry: Option<&Entry>, cask_owned: bool, microsoft: bool, os: &str, exe: &str) -> (Option<Update>, Option<String>) {
     if a.source == "Mac App Store" || microsoft {
         return (None, None); // `mas` / `msupdate` providers report these.
     }
-    let newer = |build: &str, short: &str| if a.build.is_empty() || build.is_empty() { version::is_newer(short, &a.short) } else { version::is_newer(build, &a.build) };
     let base = |latest: String, source: &str| Update {
         name: a.name.clone(),
         provider: "apps".into(),
@@ -139,7 +150,13 @@ fn plan_update(a: &App, cast: Option<Cast>, entry: Option<&Entry>, cask_owned: b
         (Some(vec![exe.to_string(), "__app-install".into(), a.path.clone(), src.to_string()]), Some(vec![exe.to_string(), "__app-restore".into(), backup, a.path.clone()]))
     };
 
+    let too_new = entry.filter(|e| version::is_newer(&e.version, &a.short) && version::is_newer(&e.min_os, os));
+    let too_new = too_new.map(|e| format!("{} needs macOS {} or later", e.version, e.min_os));
+
     if let Some(e) = entry.filter(|_| cask_owned) {
+        if too_new.is_some() {
+            return (None, too_new);
+        }
         // Cask-managed app that updates itself but fell behind: brew upgrades it (with --greedy).
         if version::is_newer(&e.version, &a.short) {
             let mut u = base(e.version.clone(), "Homebrew cask");
@@ -154,9 +171,15 @@ fn plan_update(a: &App, cast: Option<Cast>, entry: Option<&Entry>, cask_owned: b
         return (None, None);
     }
     let feed_checked = cast.is_some();
-    if let Some(c) = cast.filter(|c| newer(&c.build, &c.short)) {
-        let latest = if c.short.is_empty() { c.build.clone() } else { c.short.clone() };
-        let mut u = base(latest, "Sparkle feed (vendor)");
+    let installed = version::with_build(&a.short, &a.build);
+    if let Some(c) = cast.flatten().filter(|c| version::is_newer(&version::with_build(&c.short, &c.build), &installed)) {
+        // Feeds may give only the build, which for many apps is the visible version too.
+        let short = if !c.short.is_empty() { &c.short } else if a.build == a.short { &c.build } else { &a.short };
+        let mut u = base(short.clone(), "Sparkle feed (vendor)");
+        if !version::is_newer(short, &a.short) {
+            // Only the build changes: show it, or the update would read "1.0 → 1.0" and never look done.
+            (u.current, u.latest) = (installed, version::with_build(short, &c.build));
+        }
         match c.url.filter(|u| supported_archive(u)) {
             Some(url) => {
                 (u.command, u.rollback) = install(&url);
@@ -172,6 +195,9 @@ fn plan_update(a: &App, cast: Option<Cast>, entry: Option<&Entry>, cask_owned: b
         return (Some(u), None);
     }
     if let Some(e) = entry {
+        if too_new.is_some() {
+            return (None, too_new);
+        }
         if version::is_newer(&e.version, &a.short) {
             let mut u = base(e.version.clone(), &format!("Homebrew catalog ({})", e.token));
             if e.pkg {
@@ -196,6 +222,7 @@ fn plan_update(a: &App, cast: Option<Cast>, entry: Option<&Entry>, cask_owned: b
         "self-updating (Squirrel)" => "updates itself when opened (Electron/Squirrel): channel not readable from outside",
         "Sparkle" if a.feed.is_none() => "updates itself (Sparkle) but publishes no feed URL: use its “Check for Updates…” menu",
         _ if feed_checked => return (None, None),
+        _ if a.feed.is_some() => FEED_SILENT,
         _ => "update not verifiable: no official update channel found",
     };
     (None, Some(note.into()))
@@ -257,22 +284,55 @@ fn read_app(ctx: &Ctx, bundle: &Path) -> Option<App> {
     })
 }
 
-/// Newest non-channel item of a Sparkle appcast.
-pub fn latest_from_appcast(xml: &str) -> Option<Cast> {
+/// Newest item of a Sparkle appcast, outside special channels, that a Mac on macOS `os` with
+/// `installed_build` of the app can install.
+pub fn latest_from_appcast(xml: &str, os: &str, installed_build: &str) -> Option<Cast> {
     xml.split("<item")
         .skip(1)
         .map(|item| &item[..item.find("</item>").unwrap_or(item.len())])
         .filter(|item| !item.contains("<sparkle:channel>"))
         .filter_map(|item| {
-            let enclosure = item.find("<enclosure").map(|i| &item[i..]);
-            let build = field(item, "sparkle:version")?;
-            Some(Cast {
-                build,
-                short: field(item, "sparkle:shortVersionString").unwrap_or_default(),
-                url: enclosure.and_then(|e| field(e, "url")),
+            // Deltas patch one exact old build, and may come before the full download.
+            let (item, _) = cut(item, "sparkle:deltas");
+            let (item, announced) = cut(&item, "sparkle:informationalUpdate");
+            if announced.is_some_and(|a| only_announced(&a, installed_build)) {
+                return None;
+            }
+            // No full download: an announcement with a link.
+            let enclosure = &item[item.find("<enclosure")?..];
+            let above = |k: &str, have: &str| field(&item, k).is_some_and(|min| version::is_newer(&min, have));
+            let fits = !above("sparkle:minimumSystemVersion", os)
+                && !above("sparkle:minimumUpdateVersion", installed_build)
+                && !field(&item, "sparkle:maximumSystemVersion").is_some_and(|max| version::is_newer(os, &max))
+                && field(&item, "sparkle:hardwareRequirements").is_none_or(|h| h.split(',').all(|r| r.trim().is_empty() || (r.trim() == "arm64" && cfg!(target_arch = "aarch64"))))
+                && field(enclosure, "sparkle:os").is_none_or(|o| o == "macos");
+            fits.then_some(Cast {
+                build: field(&item, "sparkle:version")?,
+                short: field(&item, "sparkle:shortVersionString").unwrap_or_default(),
+                url: field(enclosure, "url"),
             })
         })
-        .max_by(|a, b| version::compare(&a.build, &b.build))
+        .max_by(|a, b| version::compare(&version::with_build(&a.short, &a.build), &version::with_build(&b.short, &b.build)))
+}
+
+/// `item` without its `<tag>` element, and that element's content.
+fn cut(item: &str, tag: &str) -> (String, Option<String>) {
+    let Some(start) = item.find(&format!("<{tag}")) else { return (item.to_string(), None) };
+    let (open, close) = (&item[start..], format!("</{tag}>"));
+    let (body, rest) = match (open.find("/>"), open.find('>')) {
+        (Some(e), Some(gt)) if e < gt => ("", &open[e + 2..]),
+        _ => open.split_once(&close).unwrap_or((open, "")),
+    };
+    (format!("{}{rest}", &item[..start]), Some(body.to_string()))
+}
+
+/// `informationalUpdate` applies to everyone, or just to the installed builds it lists.
+fn only_announced(body: &str, installed_build: &str) -> bool {
+    let builds: Vec<&str> = body.split("<sparkle:version>").skip(1).filter_map(|s| s.split('<').next()).collect();
+    let below = field(body, "sparkle:belowVersion");
+    (builds.is_empty() && below.is_none())
+        || builds.iter().any(|b| version::compare(b.trim(), installed_build).is_eq())
+        || below.is_some_and(|b| version::is_newer(&b, installed_build))
 }
 
 /// `<k>v</k>` element or `k="v"` attribute.
@@ -309,9 +369,56 @@ mod tests {
                 url="https://x/a-3.1.dmg" length="1"/></item>
             <item><sparkle:channel>beta</sparkle:channel><sparkle:version>400</sparkle:version></item>
         </channel></rss>"#;
+        let latest_from_appcast = |xml| latest_from_appcast(xml, "27.3.1", "100");
         assert_eq!(latest_from_appcast(xml), Some(Cast { build: "310".into(), short: "3.1".into(), url: Some("https://x/a-3.1.dmg".into()) }));
         assert_eq!(latest_from_appcast("<rss/>"), None);
         assert!(supported_archive("https://x/a.dmg?x=1") && !supported_archive("https://x/a.pkg") && !supported_archive("https://x/a.delta"));
+    }
+
+    #[test]
+    fn appcast_skips_what_this_mac_cannot_install() {
+        let good = r#"<item><enclosure url="https://x/2.zip" sparkle:version="200" sparkle:shortVersionString="2.0"/></item>"#;
+        let build = |extra: &str| {
+            let xml = format!(r#"{good}<item>{extra}<sparkle:version>300</sparkle:version><enclosure url="https://x/3.zip"/></item>"#);
+            let c = latest_from_appcast(&xml, "27.3.1", "100").unwrap();
+            assert!(c.build != "300" || c.url.as_deref() == Some("https://x/3.zip"), "{extra}: {c:?}");
+            c.build
+        };
+        for skipped in [
+            "<sparkle:minimumSystemVersion>99.0</sparkle:minimumSystemVersion>",
+            "<sparkle:maximumSystemVersion>26.9</sparkle:maximumSystemVersion>",
+            "<sparkle:minimumUpdateVersion>150</sparkle:minimumUpdateVersion>",
+            "<sparkle:hardwareRequirements>quantum</sparkle:hardwareRequirements>",
+            "<sparkle:informationalUpdate/>",
+            "<sparkle:informationalUpdate></sparkle:informationalUpdate>",
+            "<sparkle:informationalUpdate><sparkle:version>90</sparkle:version><sparkle:version>100</sparkle:version></sparkle:informationalUpdate>",
+            "<sparkle:informationalUpdate><sparkle:belowVersion>120</sparkle:belowVersion></sparkle:informationalUpdate>",
+        ] {
+            assert_eq!(build(skipped), "200", "{skipped}");
+        }
+        for fine in [
+            "<sparkle:minimumSystemVersion>27.3</sparkle:minimumSystemVersion><sparkle:maximumSystemVersion>27.3.1</sparkle:maximumSystemVersion>",
+            "<sparkle:informationalUpdate><sparkle:version>90</sparkle:version></sparkle:informationalUpdate>",
+            r#"<sparkle:deltas><enclosure url="https://x/3-from-100.delta" sparkle:deltaFrom="100" sparkle:version="300"/></sparkle:deltas>"#,
+        ] {
+            assert_eq!(build(fine), "300", "{fine}");
+        }
+        assert_eq!(latest_from_appcast("<item><sparkle:version>300</sparkle:version><link>https://x</link></item>", "27.3.1", "100"), None, "nothing to download");
+    }
+
+    #[test]
+    fn a_build_only_update_is_offered_until_that_build_is_installed() {
+        let cast = |short: &str, build: &str| Some(Some(Cast { build: build.into(), short: short.into(), url: Some("https://v/foo.zip".into()) }));
+        let plan = |a: &App, c| plan_update(a, c, None, false, false, "27.3.1", "u").0.map(|u| (u.current, u.latest));
+        let mut a = app("Sparkle", Some("f"));
+        let s = |c: &str, l: &str| Some((c.to_string(), l.to_string()));
+        assert_eq!(plan(&a, cast("1.0", "101")), s("1.0 (100)", "1.0 (101)"));
+        assert_eq!(plan(&a, cast("1.0", "100")), None);
+        assert_eq!(plan(&a, cast("2.0", "5")), s("1.0", "2.0"), "another build scheme");
+        assert_eq!(plan(&a, cast("0.9", "999")), None);
+        assert_eq!(plan(&a, cast("", "101")), s("1.0 (100)", "1.0 (101)"));
+        a.build = "1.0".into();
+        assert_eq!(plan(&a, cast("", "1.1")), s("1.0", "1.1"));
     }
 
     fn app(source: &'static str, feed: Option<&str>) -> App {
@@ -320,8 +427,9 @@ mod tests {
 
     #[test]
     fn channel_priority() {
-        let e = Entry { app: "Foo.app".into(), token: "foo".into(), version: "2.0".into(), ids: vec![], pkg: false };
-        let cast = || Some(Cast { build: "200".into(), short: "2.0".into(), url: Some("https://v/foo.zip".into()) });
+        let e = Entry { app: "Foo.app".into(), token: "foo".into(), version: "2.0".into(), ids: vec![], pkg: false, min_os: "13".into() };
+        let cast = || Some(Some(Cast { build: "200".into(), short: "2.0".into(), url: Some("https://v/foo.zip".into()) }));
+        let plan_update = |a: &App, cast, entry, owned, ms, exe: &str| plan_update(a, cast, entry, owned, ms, "27.3.1", exe);
         // cask-owned → brew upgrade --greedy
         let (u, _) = plan_update(&app("Sparkle", Some("f")), cast(), Some(&e), true, false, "upkeep");
         assert_eq!(u.unwrap().command.unwrap().join(" "), "brew upgrade --cask --greedy foo");
@@ -340,6 +448,15 @@ mod tests {
         // App Store / Microsoft: other providers
         assert!(plan_update(&app("Mac App Store", None), cast(), Some(&e), false, false, "u").0.is_none());
         assert!(plan_update(&app("manual", None), None, Some(&e), false, true, "u").0.is_none());
+        // needs a newer macOS → said, not offered
+        let future = Entry { min_os: "99".into(), ..e.clone() };
+        for owned in [true, false] {
+            let (u, note) = plan_update(&app("manual", None), None, Some(&future), owned, false, "u");
+            assert!(u.is_none() && note.unwrap() == "2.0 needs macOS 99 or later");
+        }
+        // feed that did not answer, or has nothing for this Mac
+        assert_eq!(plan_update(&app("Sparkle", Some("f")), None, None, false, false, "u").1.as_deref(), Some(FEED_SILENT));
+        assert_eq!(plan_update(&app("Sparkle", Some("f")), Some(None), None, false, false, "u"), (None, None));
         // nothing known → honest note
         let (u, note) = plan_update(&app("self-updating (Squirrel)", None), None, None, false, false, "u");
         assert!(u.is_none() && note.unwrap().contains("Squirrel"));
@@ -377,7 +494,7 @@ mod tests {
         assert_eq!(src("Safari"), None);
         assert_eq!(r.installed.len(), 4);
         assert!(r.issues.iter().any(|i| i.title == "Duplicate app: Dup"));
-        assert_eq!(Apps.installed_version(&c, "Nested").as_deref(), Some("2.0"));
+        assert_eq!(Apps.installed_version(&c, "Nested").as_deref(), Some("2.0 (2.0)"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

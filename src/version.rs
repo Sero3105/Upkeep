@@ -60,7 +60,6 @@ fn compare_parts(a: &[u64], b: &[u64]) -> Ordering {
 }
 
 /// An app's visible version and build number in one string `compare` understands: "1.0 (100)".
-#[allow(dead_code)]
 pub fn with_build(short: &str, build: &str) -> String {
     if build.is_empty() { short.to_string() } else { format!("{short} ({build})") }
 }
