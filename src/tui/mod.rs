@@ -1043,6 +1043,7 @@ mod tests {
         }
         let mut app = sample();
         app.ctx.runner = Arc::new(Slow(false.into()));
+        app.ctx.cellars = vec![]; // not the real Homebrew links of this Mac
         app.sel.insert("homebrew:gh".into());
         app.make_plan();
         app.scanning = true;
