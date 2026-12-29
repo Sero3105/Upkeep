@@ -8,7 +8,6 @@
 use crate::config;
 use crate::shell::{RunOpts, Runner, SystemRunner};
 use crate::version;
-use std::cmp::Ordering;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -43,18 +42,6 @@ fn plist(app: &Path, key: &str) -> Option<String> {
 
 fn versions(app: &Path) -> (String, String) {
     (plist(app, "CFBundleShortVersionString").unwrap_or_default(), plist(app, "CFBundleVersion").unwrap_or_default())
-}
-
-/// The version people see decides; the build number settles a tie, or a version that isn't
-/// plain numbers ("1.0-beta2"). Build first would refuse 2.0 (build 5) over 1.9 (build 1234),
-/// and accept the way back.
-fn newer(new: &(String, String), old: &(String, String)) -> bool {
-    let plain = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-    let builds = !new.1.is_empty() && !old.1.is_empty();
-    match version::compare(&new.0, &old.0) {
-        o if o != Ordering::Equal && (!builds || plain(&new.0) && plain(&old.0)) => o == Ordering::Greater,
-        _ => builds && version::is_newer(&new.1, &old.1),
-    }
 }
 
 /// Signature checks go through `Runner`, so tests can fake their answers.
@@ -542,7 +529,7 @@ fn install_with(r: &dyn Runner, app: &str, source: &str, check_only: bool) -> Re
         return Err(format!("download is not {id}"));
     }
     let ver = versions(new);
-    if !newer(&ver, &old) {
+    if !version::is_newer(&version::with_build(&ver.0, &ver.1), &version::with_build(&old.0, &old.1)) {
         return Err(format!("download is not newer ({} build {} vs installed {} build {})", ver.0, ver.1, old.0, old.1));
     }
     println!("Verified: {}, Team ID {old_team}, notarized", ver.0);
@@ -889,17 +876,6 @@ mod tests {
         assert!(incomplete(&t.0.join("Foo.dmg")).is_none() && incomplete(Path::new("/nonexistent/x")).is_none());
         let mut c = Command::new("true").spawn().unwrap();
         follow(&mut c, || Some((3, Some(10))), |l| assert_eq!(l, "bytes 3 10"));
-    }
-
-    #[test]
-    fn newer_versions() {
-        let n = |a: (&str, &str), b: (&str, &str)| newer(&(a.0.into(), a.1.into()), &(b.0.into(), b.1.into()));
-        assert!(n(("1.0", "101"), ("1.0", "100")) && !n(("1.0", "100"), ("1.0", "100")) && !n(("1.0", "99"), ("1.0", "100")));
-        // Another build scheme: the visible version decides, both ways.
-        assert!(n(("2.0", "5"), ("1.9", "1234")) && !n(("1.9", "1234"), ("2.0", "5")));
-        // Not plain numbers: the build decides.
-        assert!(n(("1.0", "105"), ("1.0-beta2", "100")) && !n(("1.0-beta2", "100"), ("1.0", "105")));
-        assert!(n(("1.1", ""), ("1.0", "7")) && !n(("1.0", ""), ("1.0", "7")));
     }
 
     #[test]
