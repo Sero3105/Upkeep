@@ -1,5 +1,5 @@
 use super::macos::last_line;
-use super::{Provider, argv};
+use super::{Provider, argv, by_hand};
 use crate::model::*;
 use crate::shell::Ctx;
 use serde_json::Value;
@@ -45,8 +45,13 @@ impl Provider for Pip {
         let v: Value = serde_json::from_str(&r.out).map_err(|e| format!("pip: bad JSON: {e}"))?;
         res.updates = parse(&v, managed);
         let purelib = ctx.out(&["python3", "-c", "import sysconfig;print(sysconfig.get_paths()['purelib'])"], 20).unwrap_or_default();
-        if !managed && !super::writable(&purelib) {
-            res.updates.iter_mut().for_each(|u| u.requires_admin = true);
+        if !managed && !purelib.trim().is_empty() && !super::writable(&purelib) {
+            // pip then installs into your own folder: right for what is there already, a second copy of the rest.
+            let own = ctx.out(&["python3", "-m", "pip", "list", "--user", "--format=json", "--disable-pip-version-check"], 60).and_then(|o| serde_json::from_str::<Value>(&o).ok()).unwrap_or(Value::Null);
+            let own: Vec<&str> = own.as_array().into_iter().flatten().filter_map(|p| p["name"].as_str()).collect();
+            for u in res.updates.iter_mut().filter(|u| !own.contains(&u.name.as_str())) {
+                by_hand(u, "This Python's package folder belongs to the administrator. Use a Python of your own, for example `brew install python`.");
+            }
         }
         Ok(res)
     }
@@ -285,6 +290,19 @@ mod tests {
         c.env.insert("VIRTUAL_ENV".into(), "/proj/.venv".into());
         let r = Pip.scan(&c).unwrap();
         assert!(r.updates.is_empty() && r.warnings[0].contains("never modifies"));
+    }
+
+    #[test]
+    fn a_folder_of_the_administrator_is_by_hand_but_your_own_packages_are_not() {
+        let list = r#"[{"name": "mine", "version": "1.0", "latest_version": "1.1"}, {"name": "theirs", "version": "1.0", "latest_version": "1.1"}]"#;
+        let c = ctx(MockRunner::new(&["python3"])
+            .on("python3 -m pip list --outdated --format=json --disable-pip-version-check", 0, list)
+            .on(&format!("python3 -c {MANAGED_CHECK}"), 0, "False\n")
+            .on("python3 -c import sysconfig;print(sysconfig.get_paths()['purelib'])", 0, "/nonexistent\n")
+            .on("python3 -m pip list --user --format=json --disable-pip-version-check", 0, r#"[{"name": "mine", "version": "1.0"}]"#));
+        let u = Pip.scan(&c).unwrap().updates;
+        assert!(u[0].support == Support::Supported && !u[0].requires_admin && u[0].command.is_some());
+        assert!(u[1].support == Support::Manual && u[1].command.is_none() && u[1].hint.is_some());
     }
 
     #[test]

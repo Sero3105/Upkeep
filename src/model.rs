@@ -93,6 +93,9 @@ pub struct Update {
     pub dependencies: Vec<String>,
     /// Names (same provider) of installed packages depending on this one.
     pub dependents: Vec<String>,
+    /// Other outdated packages the command updates too: what Homebrew calls dependencies and dependents.
+    #[serde(default)]
+    pub along: Vec<String>,
     /// Known problems: deprecated, pinned, incompatibilities.
     pub notes: Vec<String>,
     /// argv restoring `current`, only when the package manager supports it.

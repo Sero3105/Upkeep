@@ -73,8 +73,9 @@ OPTIONS
   -V, --version         Show version
 
 Safety: nothing is installed without explicit confirmation; sudo runs only after you
-confirm, with your password typed at the normal prompt; apps are replaced only by builds
-signed by the same developer; projects, virtualenvs and Docker data are never touched.
+confirm, with your password typed at the normal prompt; Upkeep itself replaces an app only
+with a build signed by the same developer, Homebrew checks its own downloads; projects,
+virtualenvs and Docker data are never touched.
 Data: ~/.config/upkeep (override with UPKEEP_HOME).";
 
 fn parse_args() -> Result<Args, String> {
@@ -167,9 +168,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if args.no_refresh {
-        cfg.refresh_indexes = false;
-    }
+    cfg.no_refresh = args.no_refresh;
     if !matches!(args.cmd.as_str(), "doctor" | "self-update") {
         selfupdate::auto(&cfg);
         if let Some(msg) = executor::recover(&shell::Ctx::system(cfg.clone()), &providers::registry()) {

@@ -252,7 +252,9 @@ fn read_journal(ctx: &Ctx, providers: &[Box<dyn Provider>], file: &str) -> Optio
 /// Is the target installed? A newer version will do, unless the target has a lower number than what
 /// was installed (Homebrew does that when a formula changes its version scheme): then only that one.
 fn reached(u: &Update, v: &str) -> bool {
-    if version::is_newer(&u.current, &u.latest) {
+    if version::other_hash(v, &u.latest) {
+        false
+    } else if version::is_newer(&u.current, &u.latest) {
         version::compare(v, &u.latest) == std::cmp::Ordering::Equal
     } else {
         !version::is_newer(&u.latest, v)
@@ -672,7 +674,9 @@ fn run_group(
         // A shared command gets more time, not the sum: 15 formulae would have 7.5 hours to hang.
         // An app install ends by itself when its download stalls; a slow one may take hours.
         let app = cmd.get(1).is_some_and(|c| c == "__app-install");
-        let one = if app { ctx.config.command_timeout.max(6 * 3600) } else { ctx.config.command_timeout };
+        // macOS updates are gigabytes too, and root's process can't be stopped anyway.
+        let slow = app || cmd.iter().any(|c| c == "softwareupdate");
+        let one = if slow { ctx.config.command_timeout.max(6 * 3600) } else { ctx.config.command_timeout };
         let timeout = (one * todo.len() as u64).min(one.max(2 * 3600));
         let run = |detach_tty: bool| {
             let env = tool_env(&steps[group[first]].update.provider, &cmd);
@@ -698,6 +702,9 @@ fn run_group(
         let batch_id = history::new_id();
         events(Event::Phase(owner.clone(), Phase::Verifying));
         let tail: Vec<String> = tail.into_inner().unwrap().into();
+        // Version read back, yet brew failed: doubt it if no package was left behind to explain that, or
+        // if linking failed (the version is read from `opt`, which brew links first).
+        let doubt = batch && r.status != 0 && !r.timed_out && (link_failed(&r) || todo.iter().all(|&k| installed(group[k]).is_some_and(|v| reached(&steps[group[k]].update, &v))));
         for &k in &todo {
             let i = group[k];
             let u = &steps[i].update;
@@ -709,8 +716,8 @@ fn run_group(
                 events(Event::Line([i].into(), "not updated by the shared command: retrying on its own".into()));
                 out[k] = Some(run_group(ctx, providers, steps, &[i], interactive, control, hist, events).remove(0));
                 continue;
-            } else if (batch || r.cancelled) && let Some(v) = updated {
-                Outcome::Success(v)
+            } else if (batch || r.cancelled || r.timed_out) && let Some(v) = updated {
+                if doubt { Outcome::Unverified(format!("now {v}, but Homebrew reported a problem: {}", explain(&r))) } else { Outcome::Success(v) }
             } else if r.cancelled {
                 Outcome::Skipped("stopped by user".into())
             } else if r.timed_out {
@@ -752,6 +759,11 @@ fn needs_password(r: &RunResult) -> bool {
     ["a terminal is required", "password is required", "sudo:"].iter().any(|k| src.contains(k))
 }
 
+/// Homebrew 7 wording, then the older one.
+fn link_failed(r: &RunResult) -> bool {
+    [&r.err, &r.out].iter().any(|s| s.contains("Homebrew could not link ") || s.contains("The `brew link` step did not complete"))
+}
+
 fn explain(r: &RunResult) -> String {
     let src = if r.err.trim().is_empty() { &r.out } else { &r.err };
     // Progress lines of `__app-install` are for Upkeep, never for the user.
@@ -785,7 +797,10 @@ pub fn rollback(ctx: &Ctx, providers: &[Box<dyn Provider>], rec: &Record, intera
         &RunOpts { timeout: Duration::from_secs(ctx.config.command_timeout), on_line: Some(on_line), detach_tty: !interactive, stop: STOP_GENTLY, ..Default::default() },
     );
     let verified = providers.iter().find(|p| p.id() == rec.provider).and_then(|p| p.installed_version(ctx, &rec.name));
-    let o = if !r.ok() {
+    let o = if !r.ok() && !interactive && needs_password(&r) {
+        // The command first: the app shows this on one line.
+        Outcome::Failed(format!("run `upkeep history --undo {}` in a terminal, it needs your password", rec.id))
+    } else if !r.ok() {
         Outcome::Failed(explain(&r))
     } else {
         match verified {
@@ -821,6 +836,7 @@ mod tests {
     use super::*;
     use crate::model::*;
     use crate::planner::{Risk, Step};
+    use crate::shell::Runner;
     use crate::shell::mock::{MockRunner, ctx};
 
     /// Provider whose installed version comes from `fake-ver <name>`.
@@ -965,6 +981,10 @@ mod tests {
         let r = rollback(&c, &providers, &rec, false, &h, &|_| {}).unwrap();
         assert_eq!((r.outcome.as_str(), r.operation.as_str(), r.to.as_str()), ("success", "rollback", "1.0"));
         assert!(rollback(&c, &providers, &Record::default(), false, &h, &|_| {}).is_err());
+        // A password can't be typed in the app: say where it can.
+        let c = ctx(MockRunner::new(&[]).on("fake-down ok", 1, "sudo: a terminal is required to read the password"));
+        let r = rollback(&c, &providers, &Record { id: "ab12".into(), ..rec }, false, &h, &|_| {}).unwrap();
+        assert!(r.failed() && r.detail.unwrap().contains("`upkeep history --undo ab12` in a terminal"));
         let _ = std::fs::remove_file(p);
     }
 
@@ -1153,6 +1173,69 @@ mod tests {
         let shared: Vec<_> = recs.iter().rev().map(|r| (r.name.as_str(), r.shared, r.output_tail.len())).collect();
         assert_eq!(shared, [("a", 3, 3), ("b", 3, 3), ("c", 3, 3), ("a", 3, 0), ("b", 0, 0), ("c", 0, 0)], "retried alone = a record of its own");
         let _ = std::fs::remove_file(p);
+    }
+
+    /// Every command makes version 2.0 the installed one, and ends like this.
+    struct Ends(RunResult, AtomicBool, Mutex<Vec<Duration>>);
+    impl Runner for Ends {
+        fn run(&self, argv: &[&str], o: &RunOpts) -> RunResult {
+            if argv[0] == "fake-ver" {
+                let new = self.1.load(Ordering::SeqCst) && argv[1] != "left";
+                return RunResult { out: if new { "2.0" } else { "1.0" }.into(), ..Default::default() };
+            }
+            self.1.store(true, Ordering::SeqCst);
+            self.2.lock().unwrap().push(o.timeout);
+            self.0.clone()
+        }
+        fn which(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn ends(r: RunResult, steps: &[Step]) -> (Vec<Outcome>, Duration) {
+        let run = Arc::new(Ends(r, AtomicBool::new(false), Mutex::default()));
+        let mut c = ctx(MockRunner::new(&[]));
+        c.runner = run.clone();
+        let (h, p) = hist();
+        let out = execute(&c, &[Box::new(Fake) as Box<dyn Provider>], steps, false, &Control::default(), &h, &|_| {});
+        let _ = std::fs::remove_file(p);
+        let first = run.2.lock().unwrap()[0];
+        (out, first)
+    }
+
+    #[test]
+    fn a_shared_command_that_failed_without_a_culprit_is_not_a_success() {
+        let ok = Outcome::Success("2.0".into());
+        let doubtful = |o: &Outcome| matches!(o, Outcome::Unverified(s) if s.contains("now 2.0") && s.contains("Homebrew"));
+        let (out, _) = ends(RunResult::fail(1, "Error: something"), &[brew("a"), brew("b")]);
+        assert!(out.iter().all(doubtful), "{out:?}");
+        // The one left behind explains the error: the others are fine.
+        let (out, _) = ends(RunResult::fail(1, "Error: left: download failed"), &[brew("a"), brew("left")]);
+        assert!(out[0] == ok && matches!(out[1], Outcome::Failed(_)), "{out:?}");
+        for link in ["Error: Homebrew could not link a into /opt/homebrew.", "Error: The `brew link` step did not complete successfully"] {
+            let (out, _) = ends(RunResult::fail(1, link), &[brew("a"), brew("left")]);
+            assert!(doubtful(&out[0]) && matches!(out[1], Outcome::Failed(_)), "{out:?}");
+        }
+        assert_eq!(ends(RunResult::default(), &[brew("a"), brew("b")]).0, [ok.clone(), ok]);
+    }
+
+    #[test]
+    fn out_of_time_but_installed_is_a_success_and_macos_gets_hours() {
+        let late = || RunResult { status: 130, timed_out: true, ..Default::default() };
+        let mut mac = step("macOS", false);
+        mac.update.command = Some(vec!["sudo".into(), "softwareupdate".into(), "--install".into(), "x".into()]);
+        let (out, limit) = ends(late(), &[mac]);
+        assert_eq!((&out[0], limit), (&Outcome::Success("2.0".into()), Duration::from_secs(6 * 3600)));
+        let (out, limit) = ends(late(), &[step("left", false)]);
+        assert!(matches!(&out[0], Outcome::Failed(e) if e.contains("timed out")) && limit == Duration::from_secs(1800));
+    }
+
+    #[test]
+    fn versions_that_differ_only_in_revision_letter_or_hash_are_installed() {
+        for (current, latest) in [("8.0_1", "8.0.1"), ("3.6", "3.6a"), ("1.2.3,abc123", "1.2.3,99ff"), ("5.5,2257", "5.5.1,2273")] {
+            let u = Update { current: current.into(), latest: latest.into(), ..Default::default() };
+            assert!(!reached(&u, current) && reached(&u, latest), "{current} to {latest}");
+        }
     }
 
     #[test]

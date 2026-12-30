@@ -168,6 +168,8 @@ pub struct App {
     pub sel: HashSet<String>,
     /// Updates already shown: a new one is marked for the user if it is routine, only once.
     known: HashSet<String>,
+    /// Marked by Upkeep and not touched by the user since.
+    auto: HashSet<String>,
     pub ucur: Cursor,
     pub usearch: String,
     ignored: Option<Update>,
@@ -274,6 +276,7 @@ impl App {
             health_busy: false,
             sel: HashSet::new(),
             known: HashSet::new(),
+            auto: HashSet::new(),
             ucur: Cursor::default(),
             usearch: String::new(),
             ignored: None,
@@ -383,6 +386,7 @@ impl App {
                 let ids: HashSet<String> = self.snap.updates.iter().map(Update::id).collect();
                 self.sel.retain(|id| ids.contains(id));
                 self.known.retain(|id| ids.contains(id));
+                self.auto.retain(|id| ids.contains(id));
                 self.mark_new();
                 self.start_health();
             }
@@ -406,6 +410,9 @@ impl App {
             Msg::Rollback(r) => {
                 self.undoing = None;
                 self.hist = History::open().load().0;
+                if r.as_ref().is_ok_and(|rec| rec.outcome != "failed") {
+                    self.start_scan(Ask::default()); // The undone update belongs in the list again.
+                }
                 match r {
                     Ok(rec) if rec.outcome == "success" => self.flash(format!("{} is back to {}.", rec.name, rec.to)),
                     Ok(rec) => self.flash(format!("Undo of {} {}: {}", rec.name, ui::word(&rec.outcome), rec.detail.unwrap_or_default())),
@@ -496,11 +503,16 @@ impl App {
         self.ucur.at = at.unwrap_or(self.ucur.at.min(v.len().saturating_sub(1)));
     }
 
-    /// Routine updates start marked, the first time they show up.
+    /// Routine updates start marked, the first time they show up. A newer version may no longer be
+    /// routine: then only the user may mark it.
     fn mark_new(&mut self) {
         for u in &self.snap.updates {
-            if self.known.insert(u.id()) && Section::of(u) == Section::Routine {
-                self.sel.insert(u.id());
+            let (id, routine) = (u.id(), Section::of(u) == Section::Routine);
+            if self.known.insert(id.clone()) && routine {
+                self.sel.insert(id.clone());
+                self.auto.insert(id);
+            } else if !routine && self.auto.remove(&id) {
+                self.sel.remove(&id);
             }
         }
     }
@@ -634,6 +646,8 @@ impl App {
                 let Some(u) = self.current_update() else { return };
                 if u.support != Support::Supported {
                     self.flash(format!("Upkeep can't install {}. Press enter to read how to do it.", u.name));
+                } else if self.auto.remove(&u.id()) {
+                    self.sel.remove(&u.id());
                 } else if !self.sel.remove(&u.id()) {
                     self.sel.insert(u.id());
                 }
@@ -982,6 +996,9 @@ mod tests {
         (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect()
     }
 
+    /// For tests that write the saved scan: they share one file.
+    static SAVED_SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn press(app: &mut App, c: KeyCode) {
         app.key(KeyEvent::from(c));
     }
@@ -1093,6 +1110,45 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_upkeep_set_goes_away_when_the_update_is_no_longer_routine() {
+        let mut app = sample();
+        let list = |latest: [&str; 2]| {
+            let mut v = vec![up("go", "homebrew", "1.25.1", latest[0], Support::Supported), up("node", "homebrew", "25.1.0", latest[1], Support::Supported)];
+            v.iter_mut().for_each(|u| u.is_runtime = true);
+            Snapshot { updates: v, ..Default::default() }
+        };
+        app.snap = list(["1.25.2", "25.1.1"]);
+        app.mark_new();
+        assert_eq!(app.marked(), 2);
+        // The user takes the mark off node and sets it again: now it is the user's.
+        app.ucur.at = 1;
+        letter(&mut app, ' ');
+        assert_eq!(app.marked(), 1);
+        app.ucur.at = 1;
+        letter(&mut app, ' ');
+        app.receive(Msg::ScanDone(Box::new(list(["1.26.0", "26.0.0"]))));
+        assert!(app.marked() == 1 && app.sel.contains("homebrew:node"), "{:?}", app.sel);
+    }
+
+    #[test]
+    fn an_undo_checks_again_unless_it_failed() {
+        let _guard = SAVED_SCAN.lock().unwrap_or_else(|e| e.into_inner());
+        let undone = |outcome: &str| {
+            let mut app = sample();
+            app.reg = Arc::new(vec![]);
+            app.undoing = Some("gh".into());
+            app.receive(Msg::Rollback(Ok(Box::new(Record { name: "gh".into(), outcome: outcome.into(), ..Default::default() }))));
+            let started = app.scanning();
+            while app.scanning() {
+                let m = app.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                app.receive(m);
+            }
+            started
+        };
+        assert!(undone("success") && !undone("failed"));
+    }
+
+    #[test]
     fn what_is_ignored_during_a_check_stays_away_and_comes_back_with_u() {
         let mut app = sample();
         let scanned = app.snap.clone();
@@ -1122,6 +1178,7 @@ mod tests {
                 None
             }
         }
+        let _guard = SAVED_SCAN.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = sample();
         app.ctx.runner = Arc::new(Slow(false.into()));
         press(&mut app, KeyCode::Enter);

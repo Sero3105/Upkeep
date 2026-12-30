@@ -21,16 +21,33 @@ pub fn parts(v: &str) -> Vec<u64> {
 /// (`2.0b1`): `1.1.1a` (OpenSSL) and `27B50` (Apple build) are not pre-releases.
 const STAGES: [&[&str]; 5] = [&["dev", "nightly", "canary", "snapshot", "next"], &["alpha", "a"], &["beta", "b"], &["pre", "preview", "prerelease"], &["rc"]];
 
-/// Release numbers, stage (`STAGES.len()` = final) with its numbers, build number of `1.0 (100)`.
-fn split(v: &str) -> (Vec<u64>, usize, Vec<u64>, Vec<u64>) {
+/// The parts of a version in the order they decide, each only when those before it are equal.
+struct Split<'a> {
+    release: Vec<u64>,
+    /// `STAGES.len()` = final.
+    stage: usize,
+    stage_no: Vec<u64>,
+    /// A patch letter right after the last number: `3.6a`, `9e`. 0 = none.
+    letter: u8,
+    /// Homebrew's `_1`.
+    revision: Vec<u64>,
+    /// What follows the first `,` or `+`, with that sign: a build number, or a hash.
+    tail: &'a str,
+    /// Build number of `1.0 (100)`.
+    build: Vec<u64>,
+}
+
+fn split(v: &str) -> Split<'_> {
     let (main, build) = v.split_once(" (").unwrap_or((v, ""));
+    let (main, tail) = main.split_at(main.find(['+', ',']).unwrap_or(main.len()));
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (main, revision) = main.rsplit_once('_').filter(|(m, r)| digits(r) && !parts(m).is_empty()).unwrap_or((main, ""));
+    let done = |release, stage, stage_no, letter| Split { release, stage, stage_no, letter, revision: parts(revision), tail, build: parts(build) };
     let b = main.as_bytes();
-    // Past `+` and `,` come build metadata and cask hashes: letters there say nothing about the stage.
-    let end = main.find(['+', ',']).unwrap_or(main.len());
     let mut i = 0;
-    while i < end {
+    while i < b.len() {
         let start = i;
-        while i < end && b[i].is_ascii_alphabetic() {
+        while i < b.len() && b[i].is_ascii_alphabetic() {
             i += 1;
         }
         if i == start {
@@ -47,10 +64,27 @@ fn split(v: &str) -> (Vec<u64>, usize, Vec<u64>, Vec<u64>) {
         let stage = if word.len() == 1 { word.to_string() } else { word.to_ascii_lowercase() };
         if let Some(n) = STAGES.iter().position(|s| s.contains(&stage.as_str()))
             && b[..start].iter().any(u8::is_ascii_digit) && (word.len() > 1 || single()) {
-                return (parts(&main[..start]), n, parts(&main[i..]), parts(build));
+                return done(parts(&main[..start]), n, parts(&main[i..]), 0);
             }
     }
-    (parts(main), STAGES.len(), vec![], parts(build))
+    let letter = match b {
+        [.., n, l] if n.is_ascii_digit() && l.is_ascii_alphabetic() => l.to_ascii_lowercase(),
+        _ => 0,
+    };
+    done(parts(main), STAGES.len(), vec![], letter)
+}
+
+/// A build number has an order, a hash (`,3a5f`) has none.
+fn numeric(tail: &str) -> bool {
+    tail.bytes().skip(1).all(|b| b.is_ascii_digit() || b == b'.' || b == b',')
+}
+
+/// Equal for `compare`, but not the same version: only a hash differs (`1.2,abc` and `1.2,def`).
+/// Metadata after `+` that only one side has says nothing.
+pub fn other_hash(a: &str, b: &str) -> bool {
+    let (ta, tb) = (split(a).tail, split(b).tail);
+    let both = !ta.is_empty() && !tb.is_empty();
+    ta != tb && !(numeric(ta) && numeric(tb)) && (both || ta.starts_with(',') || tb.starts_with(',')) && compare(a, b).is_eq()
 }
 
 /// Missing components are zeros: 2.0 = 2.0.0.
@@ -64,21 +98,24 @@ pub fn with_build(short: &str, build: &str) -> String {
     if build.is_empty() { short.to_string() } else { format!("{short} ({build})") }
 }
 
-/// `1.0-beta2` < `1.0-beta10` < `1.0-rc1` < `1.0` < `1.0_1`.
+/// `1.0-beta2` < `1.0-beta10` < `1.0-rc1` < `1.0` < `1.0_1` < `1.0a` < `1.0.1`, and `1.0,5` < `1.0,6` < `1.0.1,3`.
 /// Apps (`with_build`): the visible version decides; the build settles a tie, or a version that
 /// isn't plain numbers. Build first would refuse 2.0 (5) over 1.9 (1234). A build only one side
 /// has says nothing.
 pub fn compare(a: &str, b: &str) -> Ordering {
-    let ((ra, sa, na, ba), (rb, sb, nb, bb)) = (split(a), split(b));
+    let (x, y) = (split(a), split(b));
     if parts(a).is_empty() && parts(b).is_empty() {
         return a.cmp(b);
     }
-    let shown = compare_parts(&ra, &rb).then(sa.cmp(&sb)).then(compare_parts(&na, &nb));
-    if ba.is_empty() || bb.is_empty() {
+    let mut shown = compare_parts(&x.release, &y.release).then(x.stage.cmp(&y.stage)).then(compare_parts(&x.stage_no, &y.stage_no)).then(x.letter.cmp(&y.letter)).then(compare_parts(&x.revision, &y.revision));
+    if numeric(x.tail) && numeric(y.tail) {
+        shown = shown.then(compare_parts(&parts(x.tail), &parts(y.tail)));
+    }
+    if x.build.is_empty() || y.build.is_empty() {
         return shown;
     }
     let plain = |v: &str| v.split(" (").next().is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-    let build = compare_parts(&ba, &bb);
+    let build = compare_parts(&x.build, &y.build);
     if plain(a) && plain(b) { shown.then(build) } else { build }
 }
 
@@ -87,7 +124,7 @@ pub fn is_newer(candidate: &str, than: &str) -> bool {
 }
 
 pub fn bump(from: &str, to: &str) -> Bump {
-    let (a, b) = (split(from).0, split(to).0);
+    let (a, b) = (split(from).release, split(to).release);
     if parts(from).is_empty() || parts(to).is_empty() {
         return if from == to { Bump::None } else { Bump::Unknown };
     }
@@ -153,16 +190,38 @@ mod tests {
             &["1.0", "1.0-1", "1.0-2"],
             &["1.0.0+5", "1.0.0+6"],
             &["1.0 (100)", "1.0 (101)", "1.0.1 (1)"],
+            // The release decides before revisions, patch letters and builds.
+            &["8.0", "8.0_1", "8.0_2", "8.0.1", "8.0.1_1", "8.1"],
+            &["1.2_3", "1.2.1"],
+            &["3.5a", "3.6rc1", "3.6", "3.6_1", "3.6a", "3.6a_1", "3.6b", "3.6.1"],
+            &["9e", "9f", "10"],
+            &["2.0a1", "2.0b1", "2.0"],
+            &["5.5,2256", "5.5,2257", "5.5.1,2273"],
+            &["1.0+20", "1.0.1+3"],
         ] {
             for i in 0..w.len() {
                 for j in 0..w.len() {
                     assert_eq!(compare(w[i], w[j]), i.cmp(&j), "{} vs {}", w[i], w[j]);
+                    assert_eq!(bump(w[i], w[j]) == Bump::None, i == j, "{} to {}", w[i], w[j]);
                 }
             }
         }
-        assert_eq!(compare("1.1.1a", "1.1.1"), Ordering::Equal, "an OpenSSL patch letter is not an alpha");
+        assert_eq!(compare("1.1.1a", "1.1.1"), Ordering::Greater, "an OpenSSL patch letter is not an alpha");
         assert_eq!(compare("1.0.0+beta.0", "1.0.0"), Ordering::Equal);
-        assert_eq!(compare("4.1,3a5", "4.1,2b7"), Ordering::Greater, "cask hashes are not stages");
+        assert_eq!(bump("8.0_1", "8.0.1"), Bump::Patch);
+        assert_eq!(bump("5.5,2257", "6.0,1"), Bump::Major);
+    }
+
+    #[test]
+    fn hashes_have_no_order_but_are_not_the_same_version() {
+        for (a, b) in [("4.1,3a5", "4.1,2b7"), ("1.2.3,abc123", "1.2.3,99"), ("1.2,45,abc", "1.2,44,def"), ("1.2,abc", "1.2"), ("1.0+ab1", "1.0+cd2")] {
+            assert!(compare(a, b).is_eq() && compare(b, a).is_eq() && bump(a, b) == Bump::None, "{a} {b}");
+            assert!(other_hash(a, b) && other_hash(b, a) && !other_hash(a, a), "{a} {b}");
+        }
+        assert!(is_newer("1.2.4,aaa", "1.2.3,fff") && !other_hash("1.2.4,aaa", "1.2.3,fff"), "the release decides");
+        for (a, b) in [("1.0.0+beta.0", "1.0.0"), ("2.0", "2.0.0"), ("1.0,5", "1.0,5.0"), ("1.0,5", "1.0,6"), ("1.0 (1)", "1.0")] {
+            assert!(!other_hash(a, b) && !other_hash(b, a), "{a} {b}");
+        }
     }
 
     #[test]

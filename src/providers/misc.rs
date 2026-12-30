@@ -1,5 +1,5 @@
 use super::macos::last_line;
-use super::{Provider, argv, writable};
+use super::{Provider, argv, by_hand, writable};
 use crate::model::*;
 use crate::shell::Ctx;
 use crate::version;
@@ -220,7 +220,7 @@ impl Provider for Gem {
             return Err(format!("gem outdated failed: {}", r.err.trim()));
         }
         let gemdir = ctx.out(&["gem", "env", "gemdir"], 30).unwrap_or_default();
-        let admin = !writable(&gemdir);
+        let admin = !gemdir.trim().is_empty() && !writable(&gemdir);
         let updates = parse_gem(&r.out, admin);
         // Offline, `gem outdated` prints nothing and exits 0: ask for a gem that surely exists.
         if updates.is_empty() && !ctx.out(&["gem", "list", "--remote", "--exact", "rake"], 60).is_some_and(|o| o.contains("rake (")) {
@@ -243,7 +243,7 @@ pub fn parse_gem(text: &str, admin: bool) -> Vec<Update> {
         .filter_map(|l| {
             let (name, rest) = l.split_once(" (")?;
             let (cur, new) = rest.trim_end_matches(')').split_once(" < ")?;
-            Some(Update {
+            let mut u = Update {
                 name: name.into(),
                 provider: "gem".into(),
                 category: Category::Packages,
@@ -254,9 +254,12 @@ pub fn parse_gem(text: &str, admin: bool) -> Vec<Update> {
                 command: argv(&["gem", "update", name]),
                 // `gem update` keeps the old version installed: removing the new one restores it.
                 rollback: argv(&["gem", "uninstall", name, "-v", new]),
-                requires_admin: admin,
                 ..Default::default()
-            })
+            };
+            if admin {
+                by_hand(&mut u, "This Ruby's gem folder belongs to the administrator. Use a Ruby of your own, for example `brew install ruby`.");
+            }
+            Some(u)
         })
         .collect()
 }
@@ -371,5 +374,7 @@ mod tests {
         let g = parse_gem("rake (13.0.6 < 13.2.1)\nminitest (5.16.0 < 5.25.1)\n", false);
         assert_eq!(g.len(), 2);
         assert_eq!(g[0].rollback.as_ref().unwrap().join(" "), "gem uninstall rake -v 13.2.1");
+        let g = parse_gem("rake (13.0.6 < 13.2.1)\n", true);
+        assert!(g[0].support == Support::Manual && g[0].command.is_none() && g[0].hint.is_some(), "a folder of the administrator");
     }
 }

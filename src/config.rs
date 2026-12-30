@@ -44,6 +44,9 @@ pub struct Config {
     pub jobs: usize,
     /// `brew update` before checking. Refreshes metadata only, installs nothing.
     pub refresh_indexes: bool,
+    /// `--no-refresh`: for this run only, never saved.
+    #[serde(skip)]
+    pub no_refresh: bool,
     /// Read Sparkle appcasts (HTTPS) of self-updating apps.
     pub check_appcasts: bool,
     /// Per-operation timeout in seconds.
@@ -63,6 +66,7 @@ impl Default for Config {
             parallel: true,
             jobs: 0,
             refresh_indexes: true,
+            no_refresh: false,
             check_appcasts: true,
             command_timeout: 1800,
             auto_self_update: true,
@@ -142,6 +146,13 @@ pub fn ago(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_choice_for_this_run_is_not_saved() {
+        let json = serde_json::to_string(&Config { no_refresh: true, ..Default::default() }).unwrap();
+        assert!(json.contains("\"refresh_indexes\":true") && !json.contains("no_refresh"));
+        assert!(!serde_json::from_str::<Config>(&json).unwrap().no_refresh);
+    }
 
     #[test]
     fn partial_config_keeps_defaults() {

@@ -140,7 +140,7 @@ fn dialog(f: &mut Frame, a: Rect, app: &App) {
         Modal::Undo(r) => ("Undo this change?", format!("{} goes back from {} to {}. Upkeep runs: {}", r.name, ui::ver(&r.to), ui::ver(&r.from), r.rollback.iter().flatten().cloned().collect::<Vec<_>>().join(" ")), "undo", "cancel"),
         Modal::HighRisk(v) => (
             "Install these too?",
-            format!("{} may break your projects. You did not choose {}, but another update needs {}.", ui::names(v, 4), if v.len() == 1 { "it" } else { "them" }, if v.len() == 1 { "it" } else { "them" }),
+            format!("{} may break your projects. You did not choose {}, but Homebrew updates {} together with what you chose.", ui::names(v, 4), if v.len() == 1 { "it" } else { "them" }, if v.len() == 1 { "it" } else { "them" }),
             "install everything",
             "go back",
         ),
@@ -384,7 +384,6 @@ fn review(f: &mut Frame, r: Rect, app: &mut App) {
         top.extend(warning(p, w));
     }
     top.push(Line::default());
-    let added = |s: &Step| s.linked_by.as_ref().map(|by| format!("added, {by} needs it"));
     let rows = |w: usize| {
         let all: Vec<&Update> = steps.iter().map(|s| &s.update).chain(&plan.manual).collect();
         let c = Cols::of(&all, w);
@@ -396,7 +395,7 @@ fn review(f: &mut Frame, r: Rect, app: &mut App) {
                     v.push(group(s.title(), if s == Section::MayBreak { WARN } else { BOLD }, w));
                 }
                 let u = &st.update;
-                v.push(row(i, c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), added(st).map_or(ui::note(u), text))));
+                v.push(row(i, c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), st.added().map_or(ui::note(u), text))));
             }
         }
         if !plan.manual.is_empty() {
@@ -410,7 +409,7 @@ fn review(f: &mut Frame, r: Rect, app: &mut App) {
     };
     let current = steps.get(cur.at).copied();
     page(f, r, top, rows, &mut cur, if steps.is_empty() { 0 } else { 3 }, |w, wide| {
-        current.map_or(vec![], |s| update_detail(&s.update, added(s).map(|a| ui::fact("", format!("Not chosen by you: {a}."))).into_iter().collect(), w, wide))
+        current.map_or(vec![], |s| update_detail(&s.update, s.added().map(|a| ui::fact("", format!("Not chosen by you: {a}."))).into_iter().collect(), w, wide))
     });
     app.pcur = cur;
 }
@@ -698,7 +697,7 @@ pub fn help(app: &App) -> Reader {
             ("Read first", "a new major version, a package many others use, or one that asks for your password or a restart"),
             ("May break", "a new version of a language, or a big change: mark it by hand if you want it"),
             ("By hand", "Upkeep can't install it; press enter to read how to do it"),
-            ("Not confirmed", "the command ended well, but the new version was not found"),
+            ("Not confirmed", "the new version was not found, or the command also reported a problem"),
         ]
         .map(|(k, t)| ui::fact(k, t)),
     );

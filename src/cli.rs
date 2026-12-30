@@ -318,7 +318,7 @@ fn undo(cfg: Config, r: &history::Record, h: &History) -> i32 {
 
 /// The step's reason to be read again after choosing: nobody marked it, or it costs something.
 fn second_thought(s: &Step) -> Option<String> {
-    let mut why: Vec<String> = s.linked_by.iter().map(|by| format!("added, {by} needs it")).collect();
+    let mut why: Vec<String> = s.added().into_iter().collect();
     if s.update.requires_admin || s.update.requires_restart || Section::of(&s.update) == Section::MayBreak {
         why.extend(ui::reasons(&s.update));
     }
@@ -450,8 +450,10 @@ pub fn update(cfg: Config, args: &Args) -> i32 {
     print_costs(&plan);
     // The choice above is the consent. Ask again only about what it did not show.
     let again: Vec<(&Step, String)> = plan.steps.iter().filter_map(|s| Some((s, second_thought(s)?))).collect();
-    if !again.is_empty() {
-        println!("\n{}", strong("Before you say yes"));
+    if !again.is_empty() || !plan.ignored.is_empty() {
+        if !again.is_empty() {
+            println!("\n{}", strong("Before you say yes"));
+        }
         let c = Cols::of(&again.iter().map(|(s, _)| &s.update).collect::<Vec<_>>(), cells() - 2);
         for (s, why) in &again {
             let u = &s.update;
@@ -492,14 +494,16 @@ struct Screen {
     live: bool,
     /// Lines of the moving part on screen now.
     drawn: usize,
-    /// A step has the terminal and may be asking for the password: only its output is printed.
-    lent: bool,
+    /// The step that has the terminal and may be asking for the password: only its output is printed.
+    lent: Option<usize>,
+    /// What the other steps did meanwhile.
+    held: Vec<Event>,
     told_stop: bool,
 }
 
 impl Screen {
     fn new(steps: &[Step], live: bool) -> Screen {
-        Screen { run: Progress::new(steps), cols: ui::run_cols(steps, cells()), live, drawn: 0, lent: false, told_stop: false }
+        Screen { run: Progress::new(steps), cols: ui::run_cols(steps, cells()), live, drawn: 0, lent: None, held: vec![], told_stop: false }
     }
 
     /// shortcut: a window made narrower wraps the old lines and leaves some behind, count wrapped lines if it bothers.
@@ -513,7 +517,7 @@ impl Screen {
     /// In one write, or the terminal shows it half done.
     fn draw(&mut self, tick: usize) {
         let mut out = self.erase();
-        if self.live && !self.lent {
+        if self.live && self.lent.is_none() {
             let rows = terminal::size().map_or(24, |(_, h)| h as usize);
             let lines = running(&self.run, cells() - 1, rows.saturating_sub(2), tick, executor::INTERRUPTED.load(Ordering::SeqCst));
             self.drawn = lines.len();
@@ -524,16 +528,24 @@ impl Screen {
     }
 
     fn event(&mut self, e: Event) {
+        let of = |i: usize| match &e {
+            Event::Phase(g, _) | Event::Line(g, _) => g.contains(&i),
+            Event::Current(k) | Event::Terminal(k, _) | Event::Bytes(k, ..) | Event::Finished(k, ..) => *k == i,
+        };
+        if self.lent.is_some_and(|i| !of(i)) {
+            return self.held.push(e);
+        }
+        let back = matches!(e, Event::Terminal(_, false));
         print!("{}", self.erase());
         match &e {
             Event::Terminal(i, lent) => {
-                self.lent = *lent;
+                self.lent = lent.then_some(*i);
                 if *lent {
                     let name = &self.run.steps[*i].update.name;
                     println!("{}", strong(format!("{name}: type your Mac password if asked. Ctrl-C stops it at once.")));
                 }
             }
-            Event::Line(_, l) if self.lent => println!("  {}", dim(l.trim_end())),
+            Event::Line(_, l) if self.lent.is_some() => println!("  {}", dim(l.trim_end())),
             Event::Phase(g, p @ (Phase::Downloading | Phase::Installing)) if !self.live && self.run.tasks[g[0]].phase != *p => {
                 let who: Vec<&str> = g.iter().map(|&i| self.run.steps[i].update.name.as_str()).collect();
                 println!("{}: {}", if *p == Phase::Downloading { "downloading" } else { "installing" }, who.join(", "));
@@ -546,10 +558,14 @@ impl Screen {
             say(ui::step_line(&self.run, i, &self.cols, cells() - 1, 0));
         }
         self.draw(0);
+        if back {
+            // Another step may take the terminal in there: what follows is held again.
+            std::mem::take(&mut self.held).into_iter().for_each(|e| self.event(e));
+        }
     }
 
     fn tick(&mut self, tick: usize) {
-        if self.lent {
+        if self.lent.is_some() {
             return;
         }
         if self.live {
@@ -736,13 +752,31 @@ mod tests {
         let step = |u: Update, by: Option<&str>| Step { update: u, risk: Risk::Low, reasons: vec![], linked_by: by.map(String::from), stage: 0 };
         assert_eq!(second_thought(&step(up("gh", "homebrew", "1.0", "1.1"), None)), None);
         assert_eq!(second_thought(&step(up("ffmpeg", "homebrew", "7.0", "8.0"), None)), None);
-        assert_eq!(second_thought(&step(up("x264", "homebrew", "1.0", "1.1"), Some("ffmpeg"))).unwrap(), "added, ffmpeg needs it");
+        assert_eq!(second_thought(&step(up("x264", "homebrew", "1.0", "1.1"), Some("ffmpeg"))).unwrap(), "added, it is updated together with ffmpeg");
         let mut u = up("macOS", "softwareupdate", "27.1", "27.2");
         u.requires_admin = true;
         assert!(second_thought(&step(u, None)).unwrap().contains("password"));
         let mut u = up("node", "homebrew", "24.0", "25.0");
         u.is_runtime = true;
         assert!(second_thought(&step(u, None)).is_some());
+    }
+
+    #[test]
+    fn others_wait_while_a_step_has_the_terminal() {
+        let steps: Vec<Step> = (0..3).map(|i| Step { update: up(&format!("p{i}"), "npm", "1.0", "1.1"), risk: Risk::Low, reasons: vec![], linked_by: None, stage: 0 }).collect();
+        let mut s = Screen::new(&steps, false);
+        let done = |i| Event::Finished(i, Outcome::Success("1.1".into()), Box::default());
+        s.event(Event::Terminal(0, true));
+        s.event(Event::Line([0].into(), "Password:".into()));
+        s.event(done(1));
+        s.event(Event::Terminal(2, true));
+        s.event(Event::Line([2].into(), "mine".into()));
+        assert_eq!((s.held.len(), s.run.finished(), s.run.log.len()), (3, 0, 1));
+        s.event(Event::Terminal(0, false));
+        assert!(s.lent == Some(2) && s.held.is_empty() && s.run.finished() == 1 && s.run.log.len() == 2, "shown in order, and the next one gets the terminal");
+        s.event(done(0));
+        s.event(Event::Terminal(2, false));
+        assert!(s.lent.is_none() && s.run.finished() == 2);
     }
 
     #[test]

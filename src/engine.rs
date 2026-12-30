@@ -178,6 +178,9 @@ pub fn load_cached() -> Option<Snapshot> {
 /// Take updates that are installed now out of the list.
 pub fn drop_done(snap: &mut Snapshot, done: &[&Update]) {
     snap.updates.retain(|u| !done.iter().any(|d| d.id() == u.id() && d.latest == u.latest));
+    for u in &mut snap.updates {
+        u.along.retain(|n| !done.iter().any(|d| d.provider == u.provider && d.name == *n));
+    }
 }
 
 /// The same in the saved scan, so the next launch doesn't offer them again.
@@ -298,6 +301,24 @@ mod tests {
         assert_eq!(ids(&seen[2]), ids(&a));
         assert_eq!(a.warnings, ["apps: one feed unreachable", "broken: offline"]);
         assert!(a.providers[2].error.is_some() && a.providers[1].error.is_some() && a.providers[0].error.is_none());
+    }
+
+    #[test]
+    fn a_cask_whose_release_or_hash_changed_stays_in_the_list() {
+        let mut snap = Snapshot::default();
+        for (current, latest) in [("5.5,2257", "5.5.1,2273"), ("1.2.3,ffff", "1.2.3,aaaa")] {
+            snap.updates.push(Update { name: latest.into(), provider: "homebrew".into(), source: "Homebrew cask".into(), current: current.into(), latest: latest.into(), ..Default::default() });
+        }
+        merge(&mut snap, &config::Config::default());
+        assert_eq!(snap.updates.len(), 2);
+    }
+
+    #[test]
+    fn what_is_done_is_no_longer_updated_along() {
+        let up = |name: &str| Update { name: name.into(), provider: "homebrew".into(), latest: "2".into(), ..Default::default() };
+        let mut snap = Snapshot { updates: vec![up("node"), Update { along: vec!["node".into(), "gh".into()], ..up("sqlite") }], ..Default::default() };
+        drop_done(&mut snap, &[&up("node")]);
+        assert_eq!((snap.updates.len(), &snap.updates[0].along), (1, &vec!["gh".to_string()]));
     }
 
     #[test]

@@ -54,7 +54,7 @@ impl Provider for Homebrew {
 
     fn scan(&self, ctx: &Ctx) -> Result<ScanResult, String> {
         let mut res = ScanResult::default();
-        if ctx.config.refresh_indexes && !recent(UPDATED, UPDATE_SECS) {
+        if ctx.config.refresh_indexes && !ctx.config.no_refresh && !recent(UPDATED, UPDATE_SECS) {
             let r = brew(ctx, &["update", "--quiet"], 300);
             if r.ok() {
                 mark(UPDATED);
@@ -110,14 +110,25 @@ impl Provider for Homebrew {
 pub fn parse(info: &Value, outdated: &Value, linked: &dyn Fn(&str) -> Option<String>, res: &mut ScanResult) {
     let empty = vec![];
     let formulae = info["formulae"].as_array().unwrap_or(&empty);
+    // By full name ("user/tap/name"), as in `outdated` and in the dependencies themselves.
     let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+    // The same with the indirect ones; and what Homebrew has no ready-made build of.
+    let mut all_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let mut unbottled: Vec<String> = vec![];
     for f in formulae {
         let name = f["name"].as_str().unwrap_or_default().to_string();
         let ver = linked(&name).or_else(|| f["linked_keg"].as_str().map(String::from)).or_else(|| {
             f["installed"].as_array().and_then(|a| a.last()).and_then(|i| i["version"].as_str()).map(String::from)
         });
         let on_request = f["installed"].as_array().and_then(|a| a.last()).is_some_and(|i| i["installed_on_request"].as_bool() == Some(true));
-        deps.insert(name.clone(), strs(&f["dependencies"]));
+        let full = f["full_name"].as_str().unwrap_or(&name).to_string();
+        let direct = strs(&f["dependencies"]);
+        let indirect = f["installed"].as_array().and_then(|a| a.last()).and_then(|i| i["runtime_dependencies"].as_array()).into_iter().flatten();
+        all_deps.insert(full.clone(), direct.iter().cloned().chain(indirect.filter_map(|d| d["full_name"].as_str().map(String::from))).collect());
+        if f["versions"]["bottle"] == false {
+            unbottled.push(full.clone());
+        }
+        deps.insert(full, direct);
         res.installed.push(Installed {
             name: name.clone(),
             version: ver.unwrap_or_else(|| "?".into()),
@@ -177,6 +188,7 @@ pub fn parse(info: &Value, outdated: &Value, linked: &dyn Fn(&str) -> Option<Str
             dependents.entry(d.as_str()).or_default().push(n.clone());
         }
     }
+    let old: Vec<&str> = outdated["formulae"].as_array().unwrap_or(&empty).iter().filter(|o| o["pinned"] != true).filter_map(|o| o["name"].as_str()).collect();
     for o in outdated["formulae"].as_array().unwrap_or(&empty) {
         let name = o["name"].as_str().unwrap_or_default().to_string();
         let current = linked(&name).or_else(|| Some(o["installed_versions"].as_array()?.last()?.as_str()?.to_string())).unwrap_or_else(|| "?".into());
@@ -198,6 +210,10 @@ pub fn parse(info: &Value, outdated: &Value, linked: &dyn Fn(&str) -> Option<Str
             ..Default::default()
         };
         u.dependents.sort();
+        // `brew upgrade` rule (upgrade/dependents.rb): no dependents of a versioned core formula, none it would have to build.
+        let versioned = name.contains('@') && !name.contains('/');
+        let dependent = |n: &str| !versioned && !unbottled.iter().any(|x| x == n) && all_deps.get(n).is_some_and(|d| d.contains(&name));
+        u.along = old.iter().filter(|n| **n != name && (u.dependencies.iter().any(|d| d == *n) || dependent(n))).map(|n| n.to_string()).collect();
         if version::is_newer(&u.current, &u.latest) {
             u.notes.push(format!("goes back to an older version: Homebrew's maintainers replaced {} with {}", u.current, u.latest));
         }
@@ -295,6 +311,28 @@ mod tests {
     }
 
     #[test]
+    fn knows_what_brew_upgrades_along() {
+        let f = |name: &str, deps: &[&str], indirect: &[&str], bottle: bool| {
+            let indirect: Vec<Value> = indirect.iter().map(|d| json!({"full_name": d})).collect();
+            json!({"name": name.rsplit('/').next(), "full_name": name, "dependencies": deps, "versions": {"bottle": bottle}, "installed": [{"version": "1.0", "runtime_dependencies": indirect}]})
+        };
+        let info = json!({"formulae": [
+            f("sqlite", &["readline"], &["readline"], true), f("readline", &[], &[], true), f("openssl@3", &[], &[], true),
+            f("node", &["sqlite", "openssl@3"], &["sqlite", "readline", "openssl@3"], true),
+            f("current", &["sqlite"], &[], true), f("far", &["current"], &["current", "sqlite"], true),
+            f("me/tap/mine", &["sqlite"], &["sqlite"], true), f("built", &["sqlite"], &[], false), f("held", &["sqlite"], &[], true)]});
+        let out = |name: &str, pinned: bool| json!({"name": name, "installed_versions": ["1.0"], "current_version": "1.1", "pinned": pinned});
+        let outdated = json!({"formulae": [out("sqlite", false), out("openssl@3", false), out("node", false), out("far", false), out("me/tap/mine", false), out("built", false), out("held", true)]});
+        let mut r = ScanResult::default();
+        parse(&info, &outdated, &|_| None, &mut r);
+        let along = |n: &str| r.updates.iter().find(|u| u.name == n).unwrap().along.clone();
+        assert_eq!(along("sqlite"), ["node", "far", "me/tap/mine"], "through a current one too; not pinned, not what must be built");
+        assert!(along("openssl@3").is_empty(), "versioned core formula");
+        assert_eq!(along("node"), ["sqlite", "openssl@3"]);
+        assert!(along("far").is_empty(), "only direct dependencies");
+    }
+
+    #[test]
     fn a_formula_can_go_down_and_the_linked_keg_is_the_installed_one() {
         let info = json!({"formulae": [{"name": "openssl@3", "linked_keg": null, "installed": [{"version": "3.5.10"}, {"version": "3.6.4"}]}],
             "casks": [{"token": "cmm", "installed": "5.0", "artifacts": [{"app": ["CMM_5.app", {"target": "CMM.app"}], "target": "/Applications/CMM.app"}]}]});
@@ -343,6 +381,10 @@ mod tests {
         Homebrew.expire();
         Homebrew.scan(&c).unwrap();
         assert_eq!(refreshes(), 4, "check again");
+        Homebrew.expire();
+        c.config.no_refresh = true;
+        Homebrew.scan(&c).unwrap();
+        assert_eq!(refreshes(), 4, "not in this run");
     }
 
     #[test]

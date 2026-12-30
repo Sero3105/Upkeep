@@ -1,4 +1,4 @@
-use super::{Provider, argv, writable};
+use super::{Provider, argv, by_hand, writable};
 use crate::model::*;
 use crate::shell::Ctx;
 use serde_json::Value;
@@ -95,12 +95,14 @@ pub fn parse_outdated(v: &Value, provider: &str, admin: bool) -> Vec<Update> {
                 support: Support::Supported,
                 command: with(latest),
                 rollback: with(current),
-                requires_admin: admin,
                 is_self_update: name == provider,
                 ..Default::default()
             };
             if info["location"].as_str().is_some_and(|l| l.starts_with("/opt/homebrew") || l.starts_with("/usr/local/Cellar")) && u.is_self_update {
                 u.notes.push("bundled with Homebrew node: `brew upgrade node` resets it".into());
+            }
+            if admin {
+                by_hand(&mut u, "npm's global folder belongs to the administrator. Use one of your own: install Node with Homebrew, or run `npm config set prefix ~/.npm-global` and install the packages again.");
             }
             if info["isDeprecated"].as_bool() == Some(true) {
                 u.notes.push("deprecated on the registry".into());
@@ -156,11 +158,14 @@ mod tests {
     fn npm_outdated_exit_1_is_not_an_error() {
         let out = r#"{"npm": {"current": "11.20.0", "wanted": "12.2.2", "latest": "12.2.2", "location": "/opt/homebrew/lib/node_modules/npm"},
                       "typescript": {"current": "5.4.0", "latest": "5.6.2", "location": "/opt/homebrew/lib/node_modules/typescript"}}"#;
+        let prefix = std::env::temp_dir().join(format!("upkeep-npm-{}", std::process::id()));
+        std::fs::create_dir_all(prefix.join("lib")).unwrap();
         let c = ctx(MockRunner::new(&["npm"])
             .on("npm ls -g --depth=0 --json", 0, r#"{"dependencies": {"npm": {"version": "11.20.0"}, "typescript": {"version": "5.4.0"}}}"#)
             .on("npm outdated -g --json", 1, out)
-            .on("npm prefix -g", 0, "/tmp\n"));
+            .on("npm prefix -g", 0, &prefix.to_string_lossy()));
         let r = Npm.scan(&c).unwrap();
+        let _ = std::fs::remove_dir_all(&prefix);
         assert_eq!(r.installed.len(), 2);
         assert_eq!(r.updates.len(), 2);
         let npm = r.updates.iter().find(|u| u.name == "npm").unwrap();
@@ -168,6 +173,16 @@ mod tests {
         let ts = r.updates.iter().find(|u| u.name == "typescript").unwrap();
         assert_eq!(ts.command.as_ref().unwrap().join(" "), "npm install -g typescript@5.6.2");
         assert_eq!(ts.rollback.as_ref().unwrap().join(" "), "npm install -g typescript@5.4.0");
+    }
+
+    #[test]
+    fn a_folder_of_the_administrator_is_by_hand() {
+        let c = ctx(MockRunner::new(&["npm"])
+            .on("npm ls -g --depth=0 --json", 0, "{}")
+            .on("npm outdated -g --json", 1, r#"{"typescript": {"current": "5.4.0", "latest": "5.6.2"}}"#)
+            .on("npm prefix -g", 0, "/nonexistent\n"));
+        let u = &Npm.scan(&c).unwrap().updates[0];
+        assert!(u.support == Support::Manual && u.command.is_none() && u.rollback.is_none() && !u.requires_admin && u.hint.as_ref().unwrap().contains("npm config set prefix"));
     }
 
     #[test]

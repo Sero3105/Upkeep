@@ -47,7 +47,7 @@ already marked, *read first* says why, *may break your projects* is only marked 
 
 **Review**<br>
 Press `enter` to see what will happen: what can be undone, what asks for your password, what was
-added because another update needs it. Nothing has changed until you press `i`.
+added because Homebrew updates it together with another one. Nothing has changed until you press `i`.
 
 </td>
 </tr>
@@ -102,7 +102,7 @@ and every command available as plain CLI with `--json` output.
 | Docker | Desktop version, engine, images | inventory | — |
 
 <sub>¹ you type your password at the normal `sudo` prompt; Upkeep never restarts the Mac, it tells you when to.
-² installed only if the download has the same bundle id, a valid signature **from the same developer (Team ID)** as the installed app, and passes Gatekeeper/notarization. The previous version is kept for rollback.
+² `.pkg` installers go through Homebrew instead, with your password and without undo. Everything else is installed only if the download has the same bundle id, a valid signature **from the same developer (Team ID)** as the installed app, and passes Gatekeeper/notarization. The previous version is kept for rollback.
 ³ every installed version is listed separately (Java 17, 21 and 25 are three entries); none is ever removed.
 ⁴ press `m` in the app, or add `--microsoft`: with automatic updates on, just looking can make Microsoft AutoUpdate install them.</sub>
 
@@ -183,7 +183,8 @@ flowchart LR
 2. **Merge.** Duplicates between sources are removed: a Chrome installed by a cask is
    updated through the cask, not reported twice.
 3. **Plan.**
-   - Outdated dependencies are added and marked *needed by X*.
+   - What Homebrew would update anyway is added and marked *updated together with X*: outdated
+     dependencies, and outdated packages that depend on X. If you ignored one of them, you are told.
    - Package managers are grouped into stages: `npm`, `pip` and `gem` run after the Homebrew
      formulae, because these may replace the runtime they use. They don't wait for apps.
    - Inside one manager: self-update first, then dependencies before dependents.
@@ -195,7 +196,8 @@ flowchart LR
    - Homebrew formulae are upgraded by one `brew upgrade`, once all are downloaded: one at a
      time, brew would also upgrade the dependents of each, which are steps of their own.
    - Steps that share a tool (`brew`, `npm`, `pip`…) never overlap: those tools lock or
-     share state. Steps needing your password run alone, so the `sudo` prompt stays readable.
+     share state. Steps known to need your password run alone, so the `sudo`
+     prompt stays readable. If another one turns out to need it, what the others print waits.
 4. **Risk.**
    - **High:** a minor/major jump of a language runtime. Needing your password or a restart is
      shown on its own: it is a cost, not a risk.
@@ -262,7 +264,8 @@ pub trait Provider: Send + Sync {
   never modified. pip is skipped entirely inside `VIRTUAL_ENV` / `CONDA_PREFIX`.
 - **Official channels, verified.** Package managers, the App Store, Apple, Microsoft
   AutoUpdate, vendor HTTPS feeds and the Homebrew cask catalog (vendor URLs, sha256).
-  An app is replaced only by a build signed by the same developer as the one you have.
+  Upkeep itself replaces an app only with a build signed by the same developer as the one you
+  have. Updates that Homebrew installs, casks and `.pkg` installers, rely on its own checks.
 - **Honest status.** "Up to date" is only said when every source answered. After a run each
   update is *updated* (verified), *not confirmed*, *failed*, *skipped* or *already up to date*. Every command that changes the system is logged.
 
@@ -300,6 +303,8 @@ checks macOS again; Microsoft only `m` or `--microsoft`.
   *updates itself when opened*. Apps with no channel at all are *not verifiable*, never guessed.
 - macOS may ask you to allow your terminal under **Privacy & Security → App Management**
   the first time Upkeep replaces an app.
+- npm, gem and pip packages in a folder that belongs to the administrator are listed under *By hand*,
+  and so is a second copy of the same app.
 - Checking whether a Docker image has a newer tag would need a `docker pull`, so it isn't done.
 - Download sizes appear only when the source reports them (macOS updates).
 

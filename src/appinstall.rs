@@ -219,8 +219,11 @@ fn closed(app: &Path) -> Result<(), String> {
         path.push(c);
     }
     let name = app.file_stem().unwrap_or_default().to_string_lossy();
-    match Command::new("pgrep").args(["-f", "--", &path]).stdout(Stdio::null()).status().map(|s| s.code()) {
+    let find = |how| Command::new("pgrep").args([how, "--", &path]).stdout(Stdio::null()).status().map(|s| s.code());
+    // Without -a, pgrep leaves out its own ancestors: the terminal Upkeep runs in.
+    match find("-af") {
         Ok(Some(1)) => Ok(()),
+        Ok(Some(0)) if matches!(find("-f"), Ok(Some(1))) => Err(format!("Upkeep is running inside {name}: quit {name} and run Upkeep from another terminal")),
         Ok(Some(0)) => Err(format!("{name} is open: quit it and try again")),
         x => Err(format!("could not check whether {name} is open: pgrep {x:?}")),
     }
@@ -792,6 +795,23 @@ mod tests {
         child.wait().unwrap();
         assert!(e.contains("is open"), "{e}");
         assert_eq!((versions(&app).0.as_str(), names(&t.0)), ("1.0", vec!["Note++ (2).app".to_string(), "new.app".to_string()]));
+    }
+
+    /// The app starts this same test again, as a terminal would start Upkeep.
+    #[test]
+    fn does_not_replace_the_app_upkeep_runs_in() {
+        if let Some(app) = std::env::var_os("UPKEEP_TEST_HOST") {
+            return println!("{:?}", closed(Path::new(&app)));
+        }
+        let t = tmp();
+        let app = t.0.join("Term.app");
+        bundle(&app, "test.host", "1.0", "1");
+        let exe = app.join("Contents/MacOS/run");
+        std::fs::write(&exe, "#!/bin/sh\n\"$1\" --exact --nocapture appinstall::tests::does_not_replace_the_app_upkeep_runs_in\nexit 0\n").unwrap();
+        let out = Command::new(&exe).arg(std::env::current_exe().unwrap()).env("UPKEEP_TEST_HOST", &app).output().unwrap();
+        let out = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(out.contains("running inside Term"), "{out}");
+        closed(&app).unwrap();
     }
 
     #[test]

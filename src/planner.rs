@@ -56,7 +56,7 @@ pub struct Step {
     pub update: Update,
     pub risk: Risk,
     pub reasons: Vec<String>,
-    /// Added automatically because a selected update needs it.
+    /// Added automatically: the update that brings it along, as its dependency or its dependent.
     pub linked_by: Option<String>,
     /// Depth in the provider `after` graph: groups the plan for display. The executor schedules
     /// on the finer per-step dependency graph.
@@ -68,7 +68,16 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// Selected but not executable by Upkeep: shown with instructions.
     pub manual: Vec<Update>,
+    /// Ignored by the user, yet Homebrew may update them with these steps.
+    pub ignored: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+impl Step {
+    /// Why it is in the plan when nobody chose it. True for a dependency and for a dependent.
+    pub fn added(&self) -> Option<String> {
+        self.linked_by.as_ref().map(|by| format!("added, it is updated together with {by}"))
+    }
 }
 
 impl Plan {
@@ -86,13 +95,21 @@ pub fn build(selected: &[Update], all: &[Update], providers: &[Box<dyn Provider>
     let mut chosen: Vec<Pick> = vec![];
     let mut seen = HashSet::new();
     let mut queue: Vec<Pick> = selected.iter().map(|u| (u.clone(), None)).collect();
-    // Expand outdated dependencies the package manager would upgrade anyway, so the plan shows them.
+    // Expand what the package manager would upgrade anyway, so the plan shows it.
     while let Some((u, by)) = queue.pop() {
         if !seen.insert(u.id()) {
             continue;
         }
         if u.support == Support::Supported {
-            for d in &u.dependencies {
+            // From the current list: a copy from an earlier run names what is already done.
+            let along = by_id.get(&u.id()).map_or(&u.along, |x| &x.along);
+            for d in along.iter().filter(|d| !by_id.contains_key(&format!("{}:{d}", u.provider))) {
+                if !plan.ignored.contains(d) {
+                    plan.ignored.push(d.clone());
+                    plan.warnings.push(format!("You ignored {d}, but Homebrew may update it too, together with {}.", u.name));
+                }
+            }
+            for d in u.dependencies.iter().chain(along) {
                 if let Some(dep) = by_id.get(&format!("{}:{d}", u.provider))
                     && !seen.contains(&dep.id()) {
                         queue.push(((*dep).clone(), Some(u.name.clone())));
@@ -274,6 +291,26 @@ mod tests {
         assert_eq!(plan.manual.len(), 1);
         let both = build(&[all[0].clone(), all[1].clone()], &all, &registry());
         assert!(both.steps.iter().all(|s| s.linked_by.is_none()), "user-selected deps are not 'linked'");
+    }
+
+    #[test]
+    fn what_brew_upgrades_along_is_in_the_plan() {
+        let mut sqlite = up("homebrew", "sqlite", "3.50.0", "3.50.1");
+        sqlite.along = vec!["node".into(), "held-back".into()];
+        let mut node = up("homebrew", "node", "24.0", "25.0");
+        node.is_runtime = true;
+        node.dependencies = vec!["sqlite".into()];
+        node.along = vec!["sqlite".into(), "yarn".into()];
+        let all = [sqlite.clone(), node, up("homebrew", "yarn", "1.0", "1.1")];
+        let plan = build(&all[..1], &all, &registry());
+        let steps: Vec<_> = plan.steps.iter().map(|s| (s.update.name.as_str(), s.linked_by.as_deref())).collect();
+        assert_eq!(steps, [("sqlite", None), ("node", Some("sqlite")), ("yarn", Some("node"))]);
+        assert_eq!(crate::ui::unasked(&plan), ["node"], "asked about before installing");
+        assert_eq!(plan.ignored, ["held-back"]);
+        assert!(plan.warnings.iter().any(|w| w.contains("ignored held-back") && w.contains("sqlite")));
+        // A retry works on a copy from before node was updated.
+        sqlite.along = vec![];
+        assert!(build(&all[..1], &[sqlite], &registry()).ignored.is_empty());
     }
 
     #[test]

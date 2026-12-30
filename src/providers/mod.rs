@@ -14,7 +14,7 @@ mod runtimes;
 mod tools;
 
 use crate::config;
-use crate::model::{Category, ScanResult};
+use crate::model::{Category, ScanResult, Support, Update};
 use crate::shell::Ctx;
 
 pub trait Provider: Send + Sync {
@@ -182,6 +182,11 @@ pub fn subdirs(dir: &str) -> Vec<String> {
 /// Is `path` writable by the current user (decides if an update would need sudo).
 pub fn writable(path: &str) -> bool {
     std::ffi::CString::new(path.trim()).is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0)
+}
+
+/// Upkeep can't install this one: say how.
+fn by_hand(u: &mut Update, hint: impl Into<String>) {
+    (u.support, u.command, u.prefetch, u.rollback, u.requires_admin, u.hint) = (Support::Manual, None, None, None, false, Some(hint.into()));
 }
 
 pub fn argv(parts: &[&str]) -> Option<Vec<String>> {

@@ -6,7 +6,7 @@
 //! Team ID (same developer as the installed app) and Gatekeeper before replacing anything.
 
 use super::catalog::{self, Entry};
-use super::{Provider, plist_strings, unescape_xml, unmark};
+use super::{Provider, by_hand, plist_strings, unescape_xml, unmark};
 use crate::model::*;
 use crate::shell::Ctx;
 use crate::version;
@@ -89,7 +89,7 @@ impl Provider for Apps {
             let entry = catalog::lookup(&idx, &a.file, &a.id);
             let owned_cask = entry.filter(|e| CASKROOMS.iter().any(|r| Path::new(r).join(&e.token).is_dir()));
             let microsoft = ms && MAU_APPS.contains(&a.id.as_str());
-            let (update, how) = plan_update(a, cast, entry, owned_cask.is_some(), microsoft, os, &exe);
+            let (mut update, how) = plan_update(a, cast, entry, owned_cask.is_some(), microsoft, os, &exe);
             if online && how.as_deref() == Some(FEED_SILENT) {
                 res.warnings.push(format!("{}: its update feed did not answer", a.name));
             }
@@ -103,6 +103,11 @@ impl Provider for Apps {
                 note: how,
                 key: Some(a.id.clone()),
             });
+            // `installed_version` reads the first copy with this file name: only that one can be verified.
+            if let Some(u) = &mut update && let Some(first) = apps.iter().find(|b| b.file == a.file).filter(|b| b.path != a.path) {
+                u.name = format!("{} ({})", a.name, Path::new(&a.path).parent().unwrap_or(Path::new("/")).display());
+                by_hand(u, format!("This is a second copy, at {}. Upkeep updates only {}. Move this copy to the Trash, or update it from its own menu.", a.path, first.path));
+            }
             res.updates.extend(update);
         }
         for (id, list) in by_id.iter().filter(|(_, l)| l.len() > 1) {
@@ -474,6 +479,27 @@ mod tests {
             std::fs::create_dir_all(c.join(e).parent().unwrap()).unwrap();
             std::fs::write(c.join(e), "").unwrap();
         }
+    }
+
+    #[test]
+    fn only_the_copy_that_can_be_verified_is_updated() {
+        let tmp = std::env::temp_dir().join(format!("upkeep-copies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        fake_app(&tmp, "A", "Two", "com.x.two", "1.0", &[]);
+        fake_app(&tmp, "B", "Two", "com.x.two", "0.9", &[]);
+        for d in ["A", "B"] {
+            let p = tmp.join(d).join("Two.app/Contents/Info.plist");
+            let xml = std::fs::read_to_string(&p).unwrap().replace("</dict>", "<key>SUFeedURL</key><string>https://x/feed</string></dict>");
+            std::fs::write(p, xml).unwrap();
+        }
+        let feed = r#"<item><sparkle:version>2.0</sparkle:version><sparkle:shortVersionString>2.0</sparkle:shortVersionString><enclosure url="https://x/2.zip"/></item>"#;
+        let mut c = ctx(MockRunner::new(&[]).on("curl -fsSL --proto =https --max-time 10 https://x/feed", 0, feed).on("sw_vers -productVersion", 0, "27.3.1"));
+        c.app_dirs = ["A", "B"].map(|d| tmp.join(d).to_string_lossy().into_owned()).to_vec();
+        let u = Apps.scan(&c).unwrap().updates;
+        assert!(u.len() == 2 && u[0].name == "Two" && u[0].support == Support::Supported);
+        assert!(u[1].support == Support::Manual && u[1].command.is_none() && u[1].id() != u[0].id());
+        assert!(u[1].hint.as_ref().unwrap().contains(&*tmp.join("B/Two.app").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
