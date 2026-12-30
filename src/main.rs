@@ -26,11 +26,12 @@ pub struct Args {
     pub failed: bool,
     pub search: String,
     pub show: Option<String>,
-    pub rollback: Option<String>,
+    pub undo: Option<String>,
     pub limit: usize,
     pub no_refresh: bool,
     pub plain: bool,
     pub fresh: bool,
+    pub microsoft: bool,
 }
 
 const HELP: &str = "\
@@ -50,7 +51,7 @@ COMMANDS
   plan          Show what an update would do, without doing it
   list          List installed software and versions
   health        Look for problems with this Mac's software
-  history       What was installed (also: --show ID, --rollback ID to undo)
+  history       What was installed (also: --show ID, --undo ID)
   doctor        Check Upkeep's own installation
   self-update   Rebuild and reinstall Upkeep from its source directory
 
@@ -61,6 +62,8 @@ OPTIONS
       --json            Machine-readable output (check, list, health, plan, history)
       --no-refresh      Skip `brew update` index refresh for this run
       --fresh           Ask every source again, even those checked a moment ago
+      --microsoft       Also ask Microsoft AutoUpdate. Never done otherwise: asking can make
+                        it install updates, if its automatic updates are on
       --plain           update: one line per event instead of a live display
       --failed          history: only failed operations
   -s, --search TEXT     history: filter by name
@@ -84,11 +87,12 @@ fn parse_args() -> Result<Args, String> {
         failed: false,
         search: String::new(),
         show: None,
-        rollback: None,
+        undo: None,
         limit: 20,
         no_refresh: false,
         plain: false,
         fresh: false,
+        microsoft: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -105,13 +109,14 @@ fn parse_args() -> Result<Args, String> {
             "-s" | "--search" => a.search = val("--search")?,
             "-n" | "--limit" => a.limit = val("--limit")?.parse().map_err(|_| "--limit needs a number")?,
             "--show" => a.show = Some(val("--show")?),
-            "--rollback" => a.rollback = Some(val("--rollback")?),
+            "--undo" | "--rollback" => a.undo = Some(val("--undo")?),
             "--json" => a.json = true,
             "--all" => a.all = true,
             "--failed" => a.failed = true,
             "--no-refresh" => a.no_refresh = true,
             "--plain" => a.plain = true,
             "--fresh" => a.fresh = true,
+            "--microsoft" => a.microsoft = true,
             s if s.starts_with('-') => return Err(format!("unknown option `{s}` (see --help)")),
             s if a.cmd.is_empty() => a.cmd = s.to_string(),
             s => return Err(format!("unexpected argument `{s}`")),

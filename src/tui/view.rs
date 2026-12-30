@@ -2,7 +2,7 @@
 //! so nothing depends on colour alone.
 
 use super::*;
-use crate::ui::{ACCENT, BAD, BOLD, Cols, MUTED, WARN, bold, count, muted, spread, text};
+use crate::ui::{ACCENT, BAD, BOLD, Cols, WARN, bold, count, muted, spread, text};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -106,6 +106,7 @@ fn footer(f: &mut Frame, r: Rect, app: &App) {
             (Tab::Updates, Some(x), _) if !x.run.failed().is_empty() => &[("t", "try the failed ones again"), ("enter", "done"), ("pgup/pgdn", "output")],
             (Tab::Updates, Some(_), _) => &[("enter", "done"), ("↑↓", "choose"), ("pgup/pgdn", "output")],
             (Tab::Updates, _, Some(_)) => &[("i", "install"), ("esc", "back"), ("↑↓", "choose")],
+            (Tab::Updates, ..) if app.snap.updates.is_empty() && !ui::not_asked(&app.snap).is_empty() => &[("r", "check again"), ("m", "check Microsoft too"), ("q", "quit")],
             (Tab::Updates, ..) if app.snap.updates.is_empty() => &[("r", "check again"), ("q", "quit")],
             (Tab::Updates, ..) if !app.usearch.is_empty() => &[("enter", "review"), ("space", "mark"), ("esc", "show all")],
             (Tab::Updates, ..) => &[("enter", "review"), ("space", "mark"), ("a", "all"), ("/", "search"), ("r", "check again")],
@@ -120,7 +121,7 @@ fn footer(f: &mut Frame, r: Rect, app: &App) {
     for (k, what) in keys {
         let more = [Span::styled(k.to_string(), ACCENT.patch(BOLD)), text(format!(" {what}   "))];
         // `? help` is always there: hints that don't fit go, from the last.
-        if left.iter().chain(&more).map(Span::width).sum::<usize>() + 6 > w {
+        if left.iter().chain(&more).map(Span::width).sum::<usize>() + 8 > w {
             break;
         }
         left.extend(more);
@@ -234,7 +235,7 @@ fn page(f: &mut Frame, r: Rect, top: Vec<Line<'static>>, rows: impl FnOnce(usize
     let r = Rect { y: r.y + n, height: r.height - n, ..r };
     let content = |w: u16| w.saturating_sub(EDGE + 1) as usize;
     if r.width >= WIDE {
-        let dw = r.width * 2 / 5;
+        let dw = r.width / 3;
         let [l, line, d] = Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(dw)]).areas(r);
         list(f, l, rows(content(l.width)), cur);
         f.render_widget(Paragraph::new(vec![Line::from(muted("│")); r.height as usize]), line);
@@ -292,6 +293,7 @@ fn updates(f: &mut Frame, r: Rect, app: &mut App) {
     let refs: Vec<&Update> = ups.iter().collect();
     let (scanning, all) = (app.scanning(), app.snap.updates.len());
     let failed = ui::unanswered(&app.snap);
+    let unasked = ui::not_asked(&app.snap);
     let title = match search(app.input == Some(InputTarget::Updates), &app.usearch, ups.len(), all, r) {
         Some(l) => l,
         None if scanning && all == 0 => headline("Checking for updates…".into(), "", r),
@@ -347,6 +349,10 @@ fn updates(f: &mut Frame, r: Rect, app: &mut App) {
                 say.push(format!("{} not shown because you ignored {}: see Settings.", count(ignored, "update"), if ignored == 1 { "it" } else { "them" }));
             }
             v.extend(say.iter().flat_map(|s| ui::wrap(s, w)).map(|l| plain(text(l))));
+        }
+        if !unasked.is_empty() {
+            v.push(group("Checked only when you ask", BOLD, w));
+            v.extend(ui::wrap(&format!("{}: {} Press m to check it now.", ui::names(&unasked, 3), ui::WHY_ON_REQUEST), w).into_iter().map(|l| plain(text(l))));
         }
         if !failed.is_empty() {
             v.push(group("Could not be checked", WARN, w));
@@ -419,7 +425,7 @@ fn run_screen(f: &mut Frame, r: Rect, app: &mut App) {
     let (n, done) = (run.steps.len(), run.is_done());
     let time = ui::secs(run.time());
     let mut top = if done {
-        vec![headline(capital(&run.summary()), format!("in {time}"), r)]
+        vec![headline(ui::capital(&run.summary()), format!("in {time}"), r)]
     } else {
         let bad = run.count("failed");
         let right = format!("{} of {n} done{}  {time}", run.finished(), if bad > 0 { format!(", {bad} failed") } else { String::new() });
@@ -441,28 +447,17 @@ fn run_screen(f: &mut Frame, r: Rect, app: &mut App) {
     }
 
     let order = x.order();
-    let pairs = run.steps.iter().map(|s| (s.update.name.as_str(), s.update.current.as_str(), s.update.latest.as_str()));
-    // The state must fit whole; the time stands at the right edge.
-    let c = Cols::new(pairs, w - 2 - 8, 25);
+    let c = ui::run_cols(&run.steps, w);
     let mut rows = vec![];
     let mut ending = "";
     for (at, &i) in order.iter().enumerate() {
-        let (t, u) = (&run.tasks[i], &run.steps[i].update);
+        let t = &run.tasks[i];
         let key = t.outcome.as_ref().map_or("", |o| o.key());
         if done && key != ending {
             ending = key;
-            rows.push(group(&capital(ui::word(key)), if key == "failed" { BAD } else { BOLD }, w));
+            rows.push(group(&ui::capital(ui::word(key)), if key == "failed" { BAD } else { BOLD }, w));
         }
-        let mark = match &t.outcome {
-            Some(o) => ui::glyph(o.key()),
-            None if run.active(i) => ui::spinner(tick),
-            None => muted("·"),
-        };
-        let mut line = vec![mark, Span::raw(" ")];
-        let state = run.state(i);
-        line.extend(c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), if t.outcome.is_none() && !run.active(i) { muted(state) } else { text(state) }));
-        let spent = run.spent(i);
-        rows.push(Row { line: spread(line, if spent.as_secs() > 0 { vec![muted(ui::secs(spent))] } else { vec![] }, w), item: Some(at) });
+        rows.push(Row { line: ui::step_line(run, i, &c, w, tick), item: Some(at) });
         if done && let Some(Outcome::Failed(e) | Outcome::Unverified(e)) = &t.outcome {
             let mut why = ui::wrap(e, w - 2);
             if why.len() > 3 {
@@ -514,11 +509,6 @@ fn step_output(run: &Progress, i: usize, w: usize) -> Vec<Line<'static>> {
     v
 }
 
-fn capital(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
-}
-
 // ---------- History ----------
 
 fn history(f: &mut Frame, r: Rect, app: &mut App) {
@@ -537,15 +527,7 @@ fn history(f: &mut Frame, r: Rect, app: &mut App) {
                 v.push(group(&day, BOLD, w));
                 last = day;
             }
-            let mut note = time;
-            if r.operation == "rollback" {
-                note += " undo";
-            }
-            if r.outcome != "success" {
-                note += &format!(" {}", ui::word(&r.outcome));
-            } else if r.rollback.is_some() {
-                note += " can be undone";
-            }
+            let note = format!("{time} {}", ui::ending(r));
             let mut line = vec![ui::glyph(&r.outcome), Span::raw(" ")];
             line.extend(c.noted(c.row(text(r.name.clone()), &r.from, &r.to), muted(note)));
             v.push(row(i, line));
@@ -561,39 +543,16 @@ fn history(f: &mut Frame, r: Rect, app: &mut App) {
     page(f, r, vec![title, Line::default()], rows, &mut cur, if recs.is_empty() { 0 } else { 4 }, |w, wide| {
         let Some(r) = current else { return vec![] };
         if !wide {
-            return ui::facts_short(&record(r), w);
+            return ui::facts_short(&ui::record(r), w);
         }
         let mut v = vec![Line::from(bold(r.name.clone())), Line::from(ui::pair(&r.from, &r.to)), Line::default()];
-        v.extend(ui::facts(&record(r), w));
+        v.extend(ui::facts(&ui::record(r), w));
         v
     });
     app.rcur = cur;
 }
 
-pub fn record(r: &Record) -> Vec<Fact> {
-    let mut v = vec![];
-    if let Some(d) = r.detail.as_ref().filter(|_| r.outcome != "success") {
-        v.push(ui::fact("", capital(d)));
-    }
-    let what = if r.operation == "rollback" { "undo, " } else { "" };
-    v.push(ui::fact("Result", format!("{what}{}", ui::word(&r.outcome))));
-    v.push(ui::fact("Undo", if r.rollback.is_some() { "possible, press u" } else { "not possible" }));
-    v.push(ui::fact("Took", r.took()));
-    v.push(ui::fact("When", config::fmt_time(r.date)));
-    if !r.command.is_empty() {
-        v.push(ui::fact("Command", r.command.join(" ")));
-    }
-    v
-}
-
 // ---------- Health ----------
-
-/// Why, then what to do: the fix must be on screen even when there is little room.
-pub fn issue(i: &HealthIssue) -> Vec<Fact> {
-    let mut v = vec![ui::fact("Found", i.reason.clone()), ui::fact("To fix", i.fix.clone()), ui::fact("If not", i.consequence.clone()), ui::fact("Where", i.component.clone())];
-    v.retain(|(_, t)| !t.is_empty());
-    v
-}
 
 fn health(f: &mut Frame, r: Rect, app: &mut App) {
     let issues: Vec<HealthIssue> = app.visible_issues().into_iter().cloned().collect();
@@ -631,7 +590,7 @@ fn health(f: &mut Frame, r: Rect, app: &mut App) {
     page(f, r, vec![headline(title, right, r), Line::default()], rows, &mut cur, if issues.is_empty() { 0 } else { 7 }, |w, wide| {
         let Some(i) = current else { return vec![] };
         let mut v = if wide { vec![Line::from(bold(i.title.clone())), Line::default()] } else { vec![] };
-        v.extend(ui::facts(&issue(i), w));
+        v.extend(ui::facts(&ui::issue(i), w));
         v
     });
     app.hcur = cur;
@@ -684,7 +643,7 @@ fn reader(f: &mut Frame, r: Rect, app: &mut App) {
     let h = area.height.saturating_sub(2) as usize;
     let max = lines.len().saturating_sub(h);
     x.top = x.top.min(max);
-    let right = if max > 0 { format!("{}%", x.top * 100 / max) } else { String::new() };
+    let right = (x.top * 100).checked_div(max).map_or(String::new(), |p| format!("{p}%"));
     f.render_widget(headline(x.title.clone(), right, r), Rect { height: 1, ..area });
     f.render_widget(Paragraph::new(lines.into_iter().skip(x.top).take(h).collect::<Vec<_>>()), Rect { y: area.y + 2, height: h as u16, ..area });
 }
@@ -719,7 +678,8 @@ pub fn help(app: &App) -> Reader {
             ("/", "search by name or source"),
             ("x", "ignore this update from now on"),
             ("u", "bring back the one you just ignored"),
-            ("r", "check again, asking every source"),
+            ("r", "check again"),
+            ("m", "check again, Microsoft apps included; that can make Microsoft AutoUpdate install updates"),
         ],
         (Tab::History, ..) => &[("enter", "read everything about a change"), ("u", "undo it, where possible; you confirm first"), ("f", "only what failed"), ("/", "search by name")],
         (Tab::Health, ..) => &[("enter", "read everything about a finding"), ("r", "check again")],
@@ -730,7 +690,7 @@ pub fn help(app: &App) -> Reader {
     head(&mut b, "Keys everywhere");
     b.extend([("1 2 3 4", "Updates, History, Health, Settings"), ("esc", "one step back"), ("q", "quit")].map(|(k, t)| ui::fact(k, t)));
     head(&mut b, "How it works");
-    b.push(ui::fact("", "Upkeep asks every source on this Mac for new versions. Routine updates start marked. Press enter to review what is marked, then i to install it. After each update Upkeep reads the installed version back: only then it shows ✓."));
+    b.push(ui::fact("", "Upkeep looks for new versions in every source on this Mac, Microsoft AutoUpdate only when you ask. Routine updates start marked. Press enter to review what is marked, then i to install it. After each update Upkeep reads the installed version back: only then it shows ✓."));
     head(&mut b, "Words");
     b.extend(
         [

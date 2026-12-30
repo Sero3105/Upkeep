@@ -16,14 +16,6 @@ impl Report {
     pub fn count(&self, s: Severity) -> usize {
         self.issues.iter().filter(|i| i.severity == s).count()
     }
-    pub fn label(&self) -> &'static str {
-        match self.score {
-            90.. => "Excellent",
-            75..90 => "Good",
-            50..75 => "Fair",
-            _ => "Poor",
-        }
-    }
 }
 
 pub fn score(issues: &[HealthIssue]) -> u8 {
@@ -203,6 +195,10 @@ fn updates_summary(snap: &Snapshot) -> Vec<HealthIssue> {
         );
     }
     let n = snap.updates.len();
+    // Only when every source answered: a failed check has its own finding.
+    if n == 0 && (!snap.warnings.is_empty() || snap.providers.iter().any(|p| p.unasked)) {
+        return out;
+    }
     out.push(match n {
         0 => HealthIssue::new(Severity::Healthy, "Everything up to date", "Software", "No pending updates found"),
         1..=20 => HealthIssue::new(Severity::Info, format!("{n} updates available"), "Software", "See the Updates tab").fix("Choose and install them from the Updates screen."),
@@ -319,6 +315,5 @@ mod tests {
             HealthIssue::new(Severity::Healthy, "c", "", ""),
         ];
         assert_eq!(score(&issues), 76);
-        assert_eq!(Report { score: 76, issues }.label(), "Good");
     }
 }

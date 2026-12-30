@@ -132,18 +132,6 @@ pub enum Severity {
     Healthy,
 }
 
-impl Severity {
-    pub const ALL: [Severity; 4] = [Severity::Critical, Severity::Warning, Severity::Info, Severity::Healthy];
-    pub fn title(self) -> &'static str {
-        match self {
-            Severity::Critical => "Critical",
-            Severity::Warning => "Warning",
-            Severity::Info => "Info",
-            Severity::Healthy => "Healthy",
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct HealthIssue {
     pub severity: Severity,
@@ -197,6 +185,9 @@ pub struct ProviderStatus {
     /// The check failed or was partial (a feed did not answer…): `updates` = 0 then does not
     /// mean "up to date".
     pub error: Option<String>,
+    /// Checked only when the user asks, and there is no recent answer: nothing is known about it.
+    #[serde(default)]
+    pub unasked: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -211,10 +202,4 @@ pub struct Snapshot {
     pub providers: Vec<ProviderStatus>,
     /// Updates hidden by the user's exclusion list.
     pub excluded: usize,
-}
-
-impl Snapshot {
-    pub fn unverifiable(&self) -> usize {
-        self.installed.iter().filter(|i| i.note.as_deref().is_some_and(|n| n.contains("not verifiable"))).count()
-    }
 }

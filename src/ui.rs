@@ -240,8 +240,8 @@ impl Cols {
             pair = 2 + 2 + new;
         }
         let room = w.saturating_sub(pair);
-        // A note worth reading needs 16 cells; it may shorten names, but not below 20.
-        let name = name.min(room.saturating_sub(want.max(16) + 2).max(if want > 0 { 12 } else { 20 })).min(room.max(4));
+        // A note worth reading needs 17 cells; it may shorten names, but not below 20.
+        let name = name.min(room.saturating_sub(want.max(17) + 2).max(if want > 0 { 12 } else { 20 })).min(room.max(4));
         let note = w.saturating_sub(name + pair + 2);
         Cols { name, old, new, note: if note < 8 { 0 } else { note } }
     }
@@ -413,9 +413,16 @@ pub fn unanswered(snap: &Snapshot) -> Vec<Fact> {
     v
 }
 
+/// Sources that are asked only on request, when nobody did lately.
+pub fn not_asked(snap: &Snapshot) -> Vec<String> {
+    snap.providers.iter().filter(|p| p.unasked).map(|p| p.name.clone()).collect()
+}
+
+pub const WHY_ON_REQUEST: &str = "just looking for updates can make it install them, so Upkeep waits for you to ask.";
+
 /// How many sources were asked: enabled, and with their tool installed.
 pub fn asked(snap: &Snapshot) -> usize {
-    snap.providers.iter().filter(|p| p.enabled && p.available).count()
+    snap.providers.iter().filter(|p| p.enabled && p.available && !p.unasked).count()
 }
 
 /// The one sentence about a scan. Never "up to date" unless every source answered in full.
@@ -425,11 +432,42 @@ pub fn verdict(snap: &Snapshot, ups: &[&Update]) -> String {
     let failed = unanswered(snap).len();
     match (ready, hand) {
         (0, 0) if failed > 0 => format!("No updates found, but {failed} of {} sources could not be checked", asked(snap).max(failed)),
+        (0, 0) if !not_asked(snap).is_empty() => "Everything Upkeep checked is up to date".into(),
         (0, 0) => "Everything Upkeep can check is up to date".into(),
         (0, n) => format!("Nothing for Upkeep to install, {} by hand", count(n, "update")),
         (n, 0) => format!("{} ready", count(n, "update")),
         (n, m) => format!("{} ready, {m} by hand", count(n, "update")),
     }
+}
+
+// ---------- one change, one finding ----------
+
+pub fn record(r: &Record) -> Vec<Fact> {
+    let mut v = vec![];
+    if let Some(d) = r.detail.as_ref().filter(|_| r.outcome != "success") {
+        v.push(fact("", capital(d)));
+    }
+    let what = if r.operation == "rollback" { "undo, " } else { "" };
+    v.push(fact("Result", format!("{what}{}", word(&r.outcome))));
+    v.push(fact("Undo", if r.rollback.is_some() { "possible" } else { "not possible" }));
+    v.push(fact("Took", r.took()));
+    v.push(fact("When", config::fmt_time(r.date)));
+    if !r.command.is_empty() {
+        v.push(fact("Command", r.command.join(" ")));
+    }
+    v
+}
+
+/// Why, then what to do: the fix must be on screen even when there is little room.
+pub fn issue(i: &HealthIssue) -> Vec<Fact> {
+    let mut v = vec![fact("Found", i.reason.clone()), fact("To fix", i.fix.clone()), fact("If not", i.consequence.clone()), fact("Where", i.component.clone())];
+    v.retain(|(_, t)| !t.is_empty());
+    v
+}
+
+pub fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
 // ---------- a run ----------
@@ -590,6 +628,41 @@ impl Progress {
     }
 }
 
+/// Columns for `step_line`: the state must fit whole, and the time stands at the right edge.
+pub fn run_cols(steps: &[Step], w: usize) -> Cols {
+    Cols::new(steps.iter().map(|s| (s.update.name.as_str(), s.update.current.as_str(), s.update.latest.as_str())), w - 2 - 8, 25)
+}
+
+/// One update of a run: how it ended or what it is doing, its versions, its time.
+pub fn step_line(run: &Progress, i: usize, c: &Cols, w: usize, tick: usize) -> Line<'static> {
+    let (t, u) = (&run.tasks[i], &run.steps[i].update);
+    let mark = match &t.outcome {
+        Some(o) => glyph(o.key()),
+        None if run.active(i) => spinner(tick),
+        None => muted("·"),
+    };
+    let state = run.state(i);
+    let state = if t.outcome.is_none() && !run.active(i) { muted(state) } else { text(state) };
+    let mut line = vec![mark, Span::raw(" ")];
+    line.extend(c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), state));
+    let spent = run.spent(i);
+    spread(line, if spent.as_secs() > 0 { vec![muted(secs(spent))] } else { vec![] }, w)
+}
+
+/// A line of history in a few words.
+pub fn ending(r: &Record) -> String {
+    let mut v = vec![];
+    if r.operation == "rollback" {
+        v.push("undo");
+    }
+    if r.outcome != "success" {
+        v.push(word(&r.outcome));
+    } else if r.rollback.is_some() {
+        v.push("can be undone");
+    }
+    v.join(" ")
+}
+
 /// Outcomes as stored in history, the ones to read first come first.
 pub const ENDINGS: [&str; 6] = ["failed", "unverified", "not-run", "skipped", "success", "already-current"];
 
@@ -715,7 +788,7 @@ mod tests {
         let items = [("google-chrome", "141.0.7390.66", "142.0.7444.60"), ("gh", "2.81.0", "2.82.1"), ("stable-aarch64-apple-darwin", "1.89.0", "1.90.0")];
         for w in [30, 40, 60, 80, 120] {
             let c = Cols::new(items.iter().copied(), w, 0);
-            let rows: Vec<Line> = items.iter().map(|(n, a, b)| Line::from(c.noted(c.row(text(*n), a, b), muted("used by 23 other packages")))).collect();
+            let rows: Vec<Line> = items.iter().map(|(n, a, b)| Line::from(c.noted(c.row(text(*n), a, b), muted("used by 23 others")))).collect();
             let at: Vec<usize> = rows.iter().map(|r| r.to_string().chars().position(|c| c == '→').unwrap()).collect();
             assert!(at.iter().all(|a| *a == at[0]), "{rows:?}");
             for (r, (_, _, new)) in rows.iter().zip(&items) {
@@ -744,6 +817,10 @@ mod tests {
         s.warnings = vec!["npm: no network".into()];
         assert_eq!(verdict(&s, &[]), "No updates found, but 1 of 2 sources could not be checked");
         assert_eq!(unanswered(&s), [fact("npm", "no network")]);
+        (s.providers[1].error, s.providers[1].unasked) = (None, true);
+        s.warnings.clear();
+        assert_eq!((verdict(&s, &[]).as_str(), asked(&s)), ("Everything Upkeep checked is up to date", 1), "one was not asked");
+        s.warnings = vec!["npm: no network".into()];
         s.providers.clear();
         assert!(!verdict(&s, &[]).contains("up to date"), "a scan saved by an older version");
     }

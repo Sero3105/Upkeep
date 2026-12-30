@@ -217,7 +217,7 @@ mod tests {
             .on(list, 0, "* Label: Something-1\n\tNew layout: 1\n")
             .on(list, 0, "Software Update Tool\n\nFinding available software\nNo new software available.\n"));
         let reg: Vec<Box<dyn Provider>> = vec![Box::new(SoftwareUpdate)];
-        let scan = || crate::engine::scan(&c, &reg, false, &|_| {}).providers.remove(0).error;
+        let scan = || crate::engine::scan(&c, &reg, Default::default(), &|_| {}).providers.remove(0).error;
         assert!(scan().unwrap().contains("exit 1"));
         assert!(scan().unwrap().contains("Can't connect"), "the failure was not cached");
         assert!(scan().is_some(), "listed but unreadable");

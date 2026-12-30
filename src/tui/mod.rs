@@ -5,7 +5,7 @@
 mod view;
 
 use crate::config::{self, Config};
-use crate::engine;
+use crate::engine::{self, Ask};
 use crate::executor::{self, Control, Event as ExecEvent, Outcome, Skip};
 use crate::health::{self, Report};
 use crate::history::{History, Record};
@@ -202,7 +202,7 @@ pub fn run(cfg: Config) -> i32 {
         return 2;
     }
     let mut app = App::new(cfg);
-    app.start_scan(false);
+    app.start_scan(Ask::default());
     let mut term = ratatui::init();
     let mut result = 0;
     let mut progress = false;
@@ -331,7 +331,7 @@ impl App {
         }
     }
 
-    fn start_scan(&mut self, fresh: bool) {
+    fn start_scan(&mut self, ask: Ask) {
         if self.scanning() || self.busy() {
             return;
         }
@@ -339,7 +339,7 @@ impl App {
         self.waiting = self.reg.iter().filter(|p| self.ctx.config.enabled(p.id())).map(|p| (p.id().to_string(), p.name().to_string())).collect();
         let (ctx, reg, tx) = (self.ctx.clone(), self.reg.clone(), self.tx.clone());
         std::thread::spawn(move || {
-            let snap = engine::scan_live(&ctx, &reg, fresh, &|st, so_far| {
+            let snap = engine::scan_live(&ctx, &reg, ask, &|st, so_far| {
                 let _ = tx.send(Msg::Source(st.id.clone(), Box::new(so_far)));
             });
             engine::save(&snap);
@@ -373,7 +373,11 @@ impl App {
                 self.mark_new();
             }
             Msg::ScanDone(s) => {
-                self.keep_place(|a| a.snap = *s);
+                self.keep_place(|a| {
+                    a.snap = *s;
+                    // Ignored while the check was running.
+                    engine::hide_ignored(&mut a.snap, &a.ctx.config);
+                });
                 self.before = None;
                 self.waiting.clear();
                 let ids: HashSet<String> = self.snap.updates.iter().map(Update::id).collect();
@@ -467,7 +471,7 @@ impl App {
             let missing = self.snap.providers.iter().any(|s| s.id == p.id() && s.enabled && !s.available);
             let on = match p.id() {
                 _ if missing => "its tool is not installed on this Mac, so there is nothing to check.",
-                "msupdate" => "asks Microsoft AutoUpdate for new versions. If automatic updates are on in that app, asking can make it download and install them.",
+                "msupdate" => "asked only when you press m in Updates. If automatic updates are on in that app, asking can make it download and install them.",
                 _ => "looks for updates here.",
             };
             v.push(Setting { section: "Where Upkeep looks", label: p.name().into(), on: Some(c.enabled(p.id())), about: vec![fact("On", on), fact("Off", "this source is left alone.")] });
@@ -552,13 +556,7 @@ impl App {
             KeyCode::Tab => self.tab = Tab::ALL[(at + 1) % 4],
             KeyCode::BackTab => self.tab = Tab::ALL[(at + 3) % 4],
             KeyCode::Char('r') if self.tab != Tab::Updates || (self.plan.is_none() && self.exec.is_none()) => {
-                if self.busy() {
-                    self.flash("Something is being installed. Try again when it is finished.");
-                } else if self.scanning() {
-                    self.flash("Already checking.");
-                } else {
-                    self.start_scan(true);
-                }
+                self.check_again(Ask { fresh: true, on_request: false });
             }
             _ => match self.tab {
                 Tab::Updates if self.exec.is_some() => self.exec_key(k),
@@ -568,6 +566,16 @@ impl App {
                 Tab::History => self.history_key(k),
                 Tab::Settings => self.settings_key(k),
             },
+        }
+    }
+
+    fn check_again(&mut self, ask: Ask) {
+        if self.busy() {
+            self.flash("Something is being installed. Try again when it is finished.");
+        } else if self.scanning() {
+            self.flash("Already checking.");
+        } else {
+            self.start_scan(ask);
         }
     }
 
@@ -671,6 +679,13 @@ impl App {
                     }
                 });
             }
+            KeyCode::Char('m') => {
+                if self.reg.iter().any(|p| p.on_request() && self.ctx.config.enabled(p.id()) && p.available(&self.ctx)) {
+                    self.check_again(Ask { fresh: false, on_request: true });
+                } else {
+                    self.flash("Microsoft AutoUpdate is not installed, or it is turned off in Settings.");
+                }
+            }
             KeyCode::Enter => self.review(),
             KeyCode::Esc => self.keep_place(|a| a.usearch.clear()),
             _ => self.unknown_key(k),
@@ -755,7 +770,7 @@ impl App {
             KeyCode::Enter | KeyCode::Esc if done => {
                 self.exec = None;
                 self.plan = None;
-                self.start_scan(false);
+                self.start_scan(Ask::default());
             }
             _ => self.unknown_key(k),
         }
@@ -771,7 +786,7 @@ impl App {
         }
         let Some(plan) = &self.plan else { return };
         // The review shows every step, high risk included: marked by hand, or asked about.
-        let steps = plan.executable(true);
+        let steps = plan.steps.clone();
         if steps.is_empty() {
             return self.flash("There is nothing Upkeep can install here. Press esc to go back.");
         }
@@ -817,7 +832,7 @@ impl App {
         let v = self.visible_issues();
         let n = v.len();
         if k.code == KeyCode::Enter {
-            let r = v.get(self.hcur.at).map(|i| Reader { title: i.title.clone(), body: view::issue(i), ..Default::default() });
+            let r = v.get(self.hcur.at).map(|i| Reader { title: i.title.clone(), body: ui::issue(i), ..Default::default() });
             self.reader = r;
         } else if k.code == KeyCode::Esc {
             self.tab = Tab::Updates;
@@ -839,7 +854,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Some(r) = self.visible_history().get(self.rcur.at).map(|r| (*r).clone()) {
-                    self.reader = Some(Reader { title: format!("{} {} → {}", r.name, r.from, r.to), body: view::record(&r), output: r.output_tail.clone(), record: Some(r), top: 0 });
+                    self.reader = Some(Reader { title: format!("{} {} → {}", r.name, r.from, r.to), body: ui::record(&r), output: r.output_tail.clone(), record: Some(r), top: 0 });
                 }
             }
             KeyCode::Char('u' | 'R') => self.ask_undo(),
@@ -915,3 +930,227 @@ fn overlay(mut new: Snapshot, old: &Snapshot, cfg: &Config) -> Snapshot {
     new.date = old.date;
     new
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn up(name: &str, provider: &str, cur: &str, new: &str, support: Support) -> Update {
+        Update {
+            name: name.into(),
+            provider: provider.into(),
+            current: cur.into(),
+            latest: new.into(),
+            source: provider.into(),
+            support,
+            command: (support == Support::Supported).then(|| vec!["true".into()]),
+            ..Default::default()
+        }
+    }
+
+    fn answered(id: &str) -> ProviderStatus {
+        ProviderStatus { id: id.into(), name: id.into(), enabled: true, available: true, ..Default::default() }
+    }
+
+    /// gh is routine, ffmpeg to read first, openjdk may break projects, macOS is by hand.
+    fn sample() -> App {
+        let mut app = App::new(Config::default());
+        app.ctx = crate::shell::mock::ctx(crate::shell::mock::MockRunner::new(&[]));
+        app.snap = Snapshot {
+            date: config::now(),
+            updates: vec![
+                up("gh", "homebrew", "2.103.1", "2.103.3", Support::Supported),
+                up("ffmpeg", "homebrew", "7.1.1", "8.0", Support::Supported),
+                up("openjdk", "homebrew", "26.0.2", "27.0.1", Support::Supported),
+                up("macOS 27.2", "softwareupdate", "27.0.1", "27.2", Support::Manual),
+            ],
+            providers: vec![answered("homebrew"), answered("softwareupdate")],
+            ..Default::default()
+        };
+        app.snap.updates[2].is_runtime = true;
+        app.health = Some(Report { score: 72, issues: vec![HealthIssue::new(Severity::Warning, "Literal ~ in PATH", "PATH", "~/.dotnet/tools").fix("Use an absolute path")] });
+        (app.sel, app.known) = Default::default();
+        app.mark_new();
+        app
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| view::draw(f, app)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect()
+    }
+
+    fn press(app: &mut App, c: KeyCode) {
+        app.key(KeyEvent::from(c));
+    }
+    fn letter(app: &mut App, c: char) {
+        press(app, KeyCode::Char(c));
+    }
+    fn said(app: &App, s: &str) -> bool {
+        app.status.as_ref().is_some_and(|(m, _)| m.contains(s))
+    }
+
+    #[test]
+    fn every_screen_renders_at_every_size_and_help_is_always_offered() {
+        let mut app = sample();
+        for (w, h) in [(40, 10), (60, 16), (80, 24), (120, 36), (200, 60)] {
+            for tab in Tab::ALL {
+                app.tab = tab;
+                let s = render(&mut app, w, h);
+                assert!(s.contains("? help"), "{w}x{h}\n{s}");
+            }
+            app.tab = Tab::Updates;
+            letter(&mut app, '?');
+            assert!(render(&mut app, w, h).contains("Keys here"));
+            press(&mut app, KeyCode::Esc);
+            press(&mut app, KeyCode::Enter);
+            assert!(render(&mut app, w, h).contains("Install 1 update?"));
+            for m in [Modal::Stop, Modal::Quit, Modal::HighRisk(vec!["node".into()])] {
+                app.modal = Some(m);
+                render(&mut app, w, h);
+            }
+            app.modal = None;
+            app.exec = Some(Exec::new(Progress::new(&app.plan.as_ref().unwrap().steps)));
+            render(&mut app, w, h);
+            app.exec.as_mut().unwrap().run.finish(vec![Outcome::Failed("no network ".repeat(40))]);
+            assert!(render(&mut app, w, h).contains("1 failed"));
+            (app.exec, app.plan) = (None, None);
+        }
+        render(&mut app, 10, 3);
+    }
+
+    #[test]
+    fn new_versions_are_whole_at_80_columns() {
+        let mut app = sample();
+        let s = render(&mut app, 80, 24);
+        for v in ["2.103.3", "8.0", "27.0.1", "27.2", "Routine", "Read first", "May break", "By hand", "1 marked"] {
+            assert!(s.contains(v), "{v}\n{s}");
+        }
+    }
+
+    #[test]
+    fn never_up_to_date_when_a_source_failed_or_was_not_asked() {
+        let mut app = sample();
+        app.snap.updates.clear();
+        assert!(render(&mut app, 100, 30).contains("Everything Upkeep can check is up to date"));
+        app.snap.providers.push(ProviderStatus { unasked: true, ..answered("Microsoft AutoUpdate") });
+        let s = render(&mut app, 100, 30);
+        assert!(s.contains("Everything Upkeep checked is") && s.contains("Press m") && s.contains("m check Microsoft"), "{s}");
+        app.snap.providers[0].error = Some("no network".into());
+        let s = render(&mut app, 100, 30);
+        assert!(!s.contains("Everything") && s.contains("1 of 2 sources could not be checked") && s.contains("no network"), "{s}");
+    }
+
+    #[test]
+    fn enter_never_installs_and_every_key_gets_an_answer() {
+        let mut app = sample();
+        letter(&mut app, 'z');
+        assert!(said(&app, "does nothing"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.plan.as_ref().unwrap().steps.len(), 1, "the routine one was marked");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.exec.is_none() && said(&app, "Press i"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.plan.is_none());
+        app.modal = Some(Modal::Stop);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.modal.is_some() && said(&app, "y or n"));
+        app.modal = None;
+        // Nothing marked: the current row, and it says so. By hand: how to do it.
+        letter(&mut app, ' ');
+        assert!(app.sel.is_empty());
+        press(&mut app, KeyCode::Enter);
+        assert!(said(&app, "Nothing was marked"));
+        press(&mut app, KeyCode::Esc);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Enter);
+        assert!(app.plan.is_none() && app.reader.is_some());
+    }
+
+    #[test]
+    fn a_search_without_results_leaves_a_row_selected_when_it_ends() {
+        let mut app = sample();
+        letter(&mut app, '/');
+        "zzz".chars().for_each(|c| letter(&mut app, c));
+        assert!(render(&mut app, 80, 24).contains("Search: zzz"));
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.usearch.is_empty() && app.current_update().is_some());
+    }
+
+    #[test]
+    fn mark_all_leaves_out_what_may_break_projects_and_what_is_by_hand() {
+        let mut app = sample();
+        assert_eq!(app.sel.len(), 1, "routine ones start marked");
+        letter(&mut app, 'a');
+        assert_eq!(app.sel, HashSet::from(["homebrew:gh".to_string(), "homebrew:ffmpeg".to_string()]));
+        letter(&mut app, 'a');
+        assert!(app.sel.is_empty());
+        app.mark_new();
+        assert!(app.sel.is_empty(), "unmarked by hand stays unmarked");
+    }
+
+    #[test]
+    fn what_is_ignored_during_a_check_stays_away_and_comes_back_with_u() {
+        let mut app = sample();
+        let scanned = app.snap.clone();
+        app.before = Some(app.snap.clone());
+        letter(&mut app, 'x');
+        app.receive(Msg::ScanDone(Box::new(scanned)));
+        assert!(!app.snap.updates.iter().any(|u| u.name == "gh") && app.snap.excluded == 1);
+        letter(&mut app, 'u');
+        assert!(app.snap.updates.iter().any(|u| u.name == "gh") && app.snap.excluded == 0);
+    }
+
+    #[test]
+    fn quit_waits_for_the_running_step_and_a_scan_blocks_installing() {
+        /// The command takes a while; the version is the new one after it.
+        struct Slow(std::sync::atomic::AtomicBool);
+        impl crate::shell::Runner for Slow {
+            fn run(&self, argv: &[&str], _: &crate::shell::RunOpts) -> crate::shell::RunResult {
+                use std::sync::atomic::Ordering::SeqCst;
+                if argv[0] == "true" {
+                    std::thread::sleep(Duration::from_millis(300));
+                    self.0.store(true, SeqCst);
+                }
+                let v = if self.0.load(SeqCst) { "2.103.3" } else { "2.103.1" };
+                crate::shell::RunResult { out: format!("gh {v}"), ..Default::default() }
+            }
+            fn which(&self, _: &str) -> Option<String> {
+                None
+            }
+        }
+        let mut app = sample();
+        app.ctx.runner = Arc::new(Slow(false.into()));
+        press(&mut app, KeyCode::Enter);
+        app.before = Some(app.snap.clone());
+        letter(&mut app, 'i');
+        assert!(app.exec.is_none(), "not while a scan is running");
+        app.before = None;
+        engine::save(&app.snap);
+        letter(&mut app, 'i');
+        let drain_until = |app: &mut App, ok: &dyn Fn(&App) -> bool| {
+            let t = Instant::now();
+            while !ok(app) {
+                assert!(t.elapsed() < Duration::from_secs(10), "timed out");
+                app.drain();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        drain_until(&mut app, &|a| a.exec.as_ref().unwrap().run.active(0));
+        letter(&mut app, 'q');
+        letter(&mut app, 'y');
+        assert!(app.quit && !app.may_exit(), "the step is still running");
+        drain_until(&mut app, &App::may_exit);
+        assert_eq!(app.exec.as_ref().unwrap().run.tasks[0].outcome, Some(Outcome::Success("2.103.3".into())), "verified");
+        assert!(app.hist.iter().any(|r| r.name == "gh" && r.outcome == "success"), "recorded");
+        for s in [app.snap.clone(), engine::load_cached().unwrap()] {
+            assert_eq!(s.updates.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(), ["ffmpeg", "openjdk", "macOS 27.2"], "only what was installed leaves the list");
+        }
+    }
+}
+
+#[cfg(test)]
+mod shots;

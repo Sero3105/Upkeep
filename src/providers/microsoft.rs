@@ -24,7 +24,12 @@ impl Provider for MicrosoftAutoUpdate {
         Path::new(MSUPDATE).exists()
     }
 
-    /// `msupdate --list` takes ~11s every time; Office ships monthly.
+    /// With automatic updates on, `msupdate --list` can make Microsoft AutoUpdate install them.
+    fn on_request(&self) -> bool {
+        true
+    }
+
+    /// How long an answer the user asked for is shown by later checks. Office ships monthly.
     fn cache_secs(&self) -> u64 {
         3600
     }

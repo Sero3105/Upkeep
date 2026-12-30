@@ -1,75 +1,92 @@
-//! Non-interactive commands and the line-based interactive `upkeep update`.
+//! Commands for the plain terminal, and `upkeep update`: one list, one question, one line per update.
+//! Words, columns and colours come from `ui`, the same as in the app.
 
+use crate::Args;
 use crate::config::{self, Config};
-use crate::engine::{self, ScanEvent};
+use crate::engine::{self, Ask, ScanEvent};
 use crate::executor::{self, Control, Event, Outcome, Phase};
 use crate::health;
 use crate::history::{self, History};
 use crate::model::*;
-use crate::planner::{self, Plan, Risk};
+use crate::planner::{self, Plan, Step};
 use crate::providers::{self, Provider};
 use crate::shell::Ctx;
-use crate::Args;
+use crate::ui::{self, ACCENT, BAD, BOLD, Cols, GOOD, MUTED, Progress, Section, WARN, bold, count, muted, text};
+use ratatui::crossterm::terminal;
+use ratatui::style::Style;
+use ratatui::text::{Line, Span};
 use std::io::{BufRead, IsTerminal, Write};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-fn color() -> bool {
-    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none()
-}
+// ---------- output ----------
 
-fn paint(code: &str, s: impl AsRef<str>) -> String {
-    if color() { format!("\x1b[{code}m{}\x1b[0m", s.as_ref()) } else { s.as_ref().to_string() }
-}
-fn bold(s: impl AsRef<str>) -> String {
-    paint("1", s)
-}
-fn dim(s: impl AsRef<str>) -> String {
-    paint("2", s)
-}
-fn green(s: impl AsRef<str>) -> String {
-    paint("32", s)
-}
-fn yellow(s: impl AsRef<str>) -> String {
-    paint("33", s)
-}
-fn red(s: impl AsRef<str>) -> String {
-    paint("31", s)
-}
-fn cyan(s: impl AsRef<str>) -> String {
-    paint("36", s)
+/// https://no-color.org: an empty NO_COLOR doesn't count.
+fn color(tty: bool) -> bool {
+    tty && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
 }
 
-fn pad(s: &str, w: usize) -> String {
-    let n = s.chars().count();
-    if n > w { s.chars().take(w.saturating_sub(1)).collect::<String>() + "…" } else { format!("{s}{}", " ".repeat(w - n)) }
+/// Cells per line. Beyond 110 the columns drift too far apart to read across.
+fn cells() -> usize {
+    let w = if std::io::stdout().is_terminal() { terminal::size().map_or(80, |(w, _)| w as usize) } else { 110 };
+    w.clamp(40, 110)
 }
 
-/// Column width that fits every value, capped so one long version can't push the rest off screen.
-fn width<'a>(vals: impl Iterator<Item = &'a str>, cap: usize) -> usize {
-    vals.map(|v| v.chars().count()).max().unwrap_or(0).min(cap)
+fn say(l: impl Into<Line<'static>>) {
+    println!("{}", ui::ansi(&l.into(), color(std::io::stdout().is_terminal())));
 }
 
-fn risk_label(r: Risk) -> String {
-    match r {
-        Risk::Low => green("LOW "),
-        Risk::Medium => yellow("MED "),
-        Risk::High => red("HIGH"),
+/// Remarks go to stderr: `--json` output stays clean.
+fn remark(mark: Style, s: &str) {
+    for (i, l) in ui::wrap(s, cells() - 2).into_iter().enumerate() {
+        let l = Line::from(vec![Span::styled(if i == 0 { "! " } else { "  " }, mark), text(l)]);
+        eprintln!("{}", ui::ansi(&l, color(std::io::stderr().is_terminal())));
     }
 }
 
-/// Scan with a compact progress line on stderr.
-pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], quiet: bool) -> Snapshot {
-    let tty = std::io::stderr().is_terminal() && !quiet;
-    let done = std::sync::Mutex::new(0usize);
-    let total = providers.iter().filter(|p| ctx.config.enabled(p.id())).count();
+fn oops(s: &str) {
+    remark(BAD, s);
+}
+
+fn paragraph(s: &str) {
+    ui::wrap(s, cells()).into_iter().for_each(|l| say(text(l)));
+}
+
+/// A styled piece inside a formatted line.
+fn show(style: Style, s: impl Into<String>) -> String {
+    ui::ansi(&Line::from(Span::styled(s.into(), style)), color(std::io::stdout().is_terminal()))
+}
+fn strong(s: impl Into<String>) -> String {
+    show(BOLD, s)
+}
+fn dim(s: impl Into<String>) -> String {
+    show(MUTED, s)
+}
+
+fn indent(n: usize, l: Line<'static>) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ".repeat(n))];
+    spans.extend(l.spans);
+    Line::from(spans)
+}
+
+// ---------- checking ----------
+
+/// Check with one progress line on stderr that names who is still to answer.
+fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], args: &Args) -> Snapshot {
+    let tty = std::io::stderr().is_terminal() && !args.json;
+    let waiting: Mutex<Vec<(&str, &str)>> = Mutex::new(providers.iter().filter(|p| ctx.config.enabled(p.id())).map(|p| (p.id(), p.name())).collect());
     let progress = |e: ScanEvent| {
         let ScanEvent::Finished(st) = e;
-        if tty {
-            let mut d = done.lock().unwrap();
-            *d += 1;
-            eprint!("\r\x1b[2K{} {}/{} {}", cyan("◆ scanning"), *d, total, dim(&st.name));
+        let mut w = waiting.lock().unwrap();
+        w.retain(|(id, _)| *id != st.id);
+        if tty && !w.is_empty() {
+            let who: Vec<String> = w.iter().map(|(_, n)| n.to_string()).collect();
+            let l = ui::clip(Line::from(vec![Span::styled("Checking ", ACCENT), text(ui::names(&who, 3))]), cells() - 1);
+            eprint!("\r\x1b[2K{}", ui::ansi(&l, color(true)));
         }
     };
-    let snap = engine::scan(ctx, providers, false, &progress);
+    let snap = engine::scan(ctx, providers, Ask { fresh: args.fresh, on_request: args.microsoft }, &progress);
     if tty {
         eprint!("\r\x1b[2K");
     }
@@ -77,82 +94,88 @@ pub fn scan(ctx: &Ctx, providers: &[Box<dyn Provider>], quiet: bool) -> Snapshot
     snap
 }
 
+/// What the list can't say: who did not answer, and who was not asked.
+fn remarks(snap: &Snapshot, args: &Args) {
+    for (who, why) in ui::unanswered(snap) {
+        remark(WARN, &format!("Could not check {who}, so updates may be missing: {why}"));
+    }
+    let unasked = ui::not_asked(snap);
+    if !unasked.is_empty() {
+        remark(MUTED, &format!("{} was not asked: {} To ask: upkeep {} --microsoft", ui::names(&unasked, 3), ui::WHY_ON_REQUEST, args.cmd));
+    }
+    if args.microsoft && !snap.providers.iter().any(|p| p.id == "msupdate" && p.enabled && p.available) {
+        remark(WARN, "Microsoft AutoUpdate is not installed, or it is turned off in Settings.");
+    }
+}
+
 fn in_scope(args: &Args, cat: Category, name: &str) -> bool {
     (args.categories.is_empty() || args.categories.contains(&cat)) && (args.only.is_empty() || args.only.iter().any(|o| o == name))
 }
 
-fn print_warnings(snap: &Snapshot) {
-    for w in &snap.warnings {
-        eprintln!("{} {w}", yellow("!"));
-    }
-}
-
 pub fn check(cfg: Config, args: &Args) -> i32 {
     let ctx = Ctx::system(cfg);
-    let snap = scan(&ctx, &providers::registry(), args.json);
-    let ups: Vec<&Update> = snap.updates.iter().filter(|u| in_scope(args, u.category, &u.name)).collect();
+    let snap = scan(&ctx, &providers::registry(), args);
     if args.json {
+        let ups: Vec<&Update> = snap.updates.iter().filter(|u| in_scope(args, u.category, &u.name)).collect();
         println!("{}", serde_json::to_string_pretty(&ups).unwrap());
+        remarks(&snap, args);
         return 0;
     }
-    print_updates(&ups);
-    let auto = ups.iter().filter(|u| u.support == Support::Supported).count();
-    println!(
-        "\n{} {} updates · {} ready to install · {} by hand{}",
-        bold("Σ"),
-        ups.len(),
-        green(auto.to_string()),
-        yellow((ups.len() - auto).to_string()),
-        if snap.excluded > 0 { dim(format!(" · {} excluded", snap.excluded)) } else { String::new() }
-    );
-    print_warnings(&snap);
-    if auto > 0 {
-        println!("{}", dim("Run `upkeep update` to choose and apply, or `upkeep plan` to preview."));
+    if !offer(&snap, args).is_empty() {
+        println!("\nNext: {}", strong("upkeep update"));
     }
     0
 }
 
-fn print_updates(ups: &[&Update]) {
-    if ups.is_empty() {
-        println!("{}", green("✓ Everything is up to date."));
-        return;
+/// Print the list. Returns what Upkeep can install, in the order of the numbers shown.
+fn offer<'a>(snap: &'a Snapshot, args: &Args) -> Vec<&'a Update> {
+    let ups = ui::by_section(snap.updates.iter().filter(|u| in_scope(args, u.category, &u.name)));
+    let all = args.categories.is_empty() && args.only.is_empty();
+    say(bold(if ups.is_empty() && !all { "No updates found for what you asked".into() } else { ui::verdict(snap, &ups) }));
+    updates_table(&ups).into_iter().for_each(say);
+    if snap.excluded > 0 {
+        println!("\n{}", dim(format!("{} not shown because you ignored them: see Settings in the app.", count(snap.excluded, "update"))));
     }
-    let wn = width(ups.iter().map(|u| u.name.as_str()), 32);
-    let wv = width(ups.iter().flat_map(|u| [u.current.as_str(), u.latest.as_str()]), 20);
+    let _ = std::io::stdout().flush();
+    if !ui::unanswered(snap).is_empty() || !ui::not_asked(snap).is_empty() || args.microsoft {
+        eprintln!();
+        remarks(snap, args);
+    }
+    ups.into_iter().filter(|u| u.support == Support::Supported).collect()
+}
+
+/// Only what can be chosen has a number.
+fn updates_table(ups: &[&Update]) -> Vec<Line<'static>> {
+    let w = cells();
+    let c = Cols::of(ups, w - 6);
+    let mut v = vec![];
     let mut last = None;
-    let mut last_hint = None;
     for (i, u) in ups.iter().enumerate() {
-        if last != Some(u.category) {
-            println!("\n{}", bold(u.category.title()));
-            last = Some(u.category);
+        let s = Section::of(u);
+        if last != Some(s) {
+            v.extend([Line::default(), Line::from(bold(s.title()))]);
+            last = Some(s);
         }
-        let (risk, _) = planner::assess(u);
-        let kind = if u.support == Support::Supported { green("ready  ") } else { yellow("by hand") };
-        println!(
-            "  {}  {}  {} {} {}  {} {}{}",
-            dim(format!("{:>3}", i + 1)),
-            pad(&u.name, wn),
-            pad(&u.current, wv),
-            dim("→"),
-            pad(&u.latest, wv),
-            kind,
-            risk_label(risk),
-            dim(format!("  {}{}", u.source, u.download_size.as_ref().map(|s| format!(" · {s}")).unwrap_or_default()))
-        );
-        // Same advice for a run of packages (e.g. PEP 668 pip): print it once.
-        if u.support == Support::Manual && u.hint.is_some() && u.hint != last_hint {
-            println!("       {}", yellow(format!("↳ {}", u.hint.as_deref().unwrap_or(""))));
+        let by_hand = s == Section::ByHand;
+        let number = if by_hand { " ".repeat(6) } else { format!("{:>4}  ", i + 1) };
+        let mut row = vec![muted(number)];
+        row.extend(c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), ui::note(u)));
+        v.push(Line::from(row));
+        // The same advice for a run of packages is printed once, below them.
+        if by_hand && let Some(h) = u.hint.as_ref().filter(|h| ups.get(i + 1).and_then(|n| n.hint.as_ref()) != Some(h)) {
+            v.extend(ui::wrap(h, w - 8).into_iter().map(|l| indent(8, Line::from(muted(l)))));
         }
-        last_hint = u.hint.clone();
     }
+    v
 }
 
 pub fn list(cfg: Config, args: &Args) -> i32 {
     let ctx = Ctx::system(cfg);
-    let snap = scan(&ctx, &providers::registry(), args.json);
+    let snap = scan(&ctx, &providers::registry(), args);
     let items: Vec<&Installed> = snap.installed.iter().filter(|i| in_scope(args, i.category, &i.name)).collect();
     if args.json {
         println!("{}", serde_json::to_string_pretty(&items).unwrap());
+        remarks(&snap, args);
         return 0;
     }
     for cat in Category::ALL {
@@ -161,224 +184,184 @@ pub fn list(cfg: Config, args: &Args) -> i32 {
             continue;
         }
         v.sort_by_key(|i| i.name.to_lowercase());
-        println!("\n{} {}", bold(cat.title()), dim(format!("({})", v.len())));
+        println!("\n{} {}", strong(cat.title()), dim(v.len().to_string()));
         for i in v {
-            println!("  {} {} {}{}", pad(&i.name, 30), pad(&i.version, 16), dim(&i.source), i.note.as_ref().map(|n| dim(format!(" · {n}"))).unwrap_or_default());
+            println!("  {} {} {}{}", ui::fit(&i.name, 30), ui::fit(ui::ver(&i.version), 16), dim(&i.source), i.note.as_ref().map(|n| dim(format!(", {n}"))).unwrap_or_default());
         }
     }
-    print_warnings(&snap);
+    remarks(&snap, args);
     0
 }
 
 pub fn health(cfg: Config, args: &Args) -> i32 {
     let ctx = Ctx::system(cfg);
-    let snap = scan(&ctx, &providers::registry(), args.json);
+    let snap = scan(&ctx, &providers::registry(), args);
     let rep = health::check(&ctx, &snap);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         return 0;
     }
-    let s = rep.score;
-    let bar = format!("{}{}", "█".repeat(s as usize / 5), "░".repeat(20 - s as usize / 5));
-    let col = if s >= 75 { green(&bar) } else if s >= 50 { yellow(&bar) } else { red(&bar) };
-    println!("\n{}  {col} {} {}", bold("System Health"), bold(format!("{s}/100")), dim(rep.label()));
-    for sev in Severity::ALL {
-        let v: Vec<&HealthIssue> = rep.issues.iter().filter(|i| i.severity == sev).collect();
+    let (look, know): (Vec<&HealthIssue>, Vec<&HealthIssue>) = rep.issues.iter().filter(|i| i.severity != Severity::Healthy).partition(|i| i.severity <= Severity::Warning);
+    say(bold(match look.len() {
+        0 => "Nothing needs your attention".into(),
+        n => format!("{} to look at", count(n, "thing")),
+    }));
+    for (title, v) in [("Look at these", look), ("Good to know", know)] {
         if v.is_empty() {
             continue;
         }
-        let head = match sev {
-            Severity::Critical => red("● Critical"),
-            Severity::Warning => yellow("● Warning"),
-            Severity::Info => cyan("● Info"),
-            Severity::Healthy => green("● Healthy"),
-        };
-        println!("\n{head} {}", dim(format!("({})", v.len())));
+        println!("\n{}", strong(title));
         for i in v {
-            println!("  {} {}", bold(&i.title), dim(format!("[{}]", i.component)));
-            if sev != Severity::Healthy {
-                println!("    {} {}", dim("why:"), i.reason);
-                if !i.consequence.is_empty() {
-                    println!("    {} {}", dim("risk:"), i.consequence);
-                }
-                if !i.fix.is_empty() {
-                    println!("    {} {}", dim("fix:"), i.fix);
-                }
-            }
+            let mark = match i.severity {
+                Severity::Critical => Span::styled("✗ ", BAD),
+                Severity::Warning => Span::styled("! ", WARN),
+                _ => muted("· "),
+            };
+            say(Line::from(vec![mark, text(i.title.clone())]));
+            ui::facts(&ui::issue(i), cells() - 4).into_iter().for_each(|l| say(indent(4, l)));
         }
     }
-    println!("\n{}", dim("Upkeep never applies these fixes automatically."));
+    println!("\n{} passed. Upkeep never changes these things for you.", count(rep.count(Severity::Healthy), "other check"));
     0
 }
+
+// ---------- history ----------
 
 pub fn history(cfg: Config, args: &Args) -> i32 {
     let h = History::open();
     let (recs, bad) = h.load();
     if bad > 0 {
-        eprintln!("{} {bad} unreadable history lines skipped", yellow("!"));
+        remark(WARN, &format!("{} of the history could not be read and were skipped.", count(bad, "line")));
     }
-    let find = |id: &str| recs.iter().find(|r| r.id == id).cloned();
-    if let Some(id) = &args.show {
-        let Some(r) = find(id) else {
-            eprintln!("no history record `{id}`");
+    if let Some(id) = args.show.as_ref().or(args.undo.as_ref()) {
+        let Some(r) = recs.iter().find(|r| r.id == *id) else {
+            oops(&format!("There is no change with id {id}. `upkeep history` lists them."));
             return 1;
         };
-        if args.json {
-            println!("{}", serde_json::to_string_pretty(&r).unwrap());
-            return 0;
-        }
-        println!("{} {} ({})", bold(&r.name), dim(&r.id), r.provider);
-        println!("  date:      {}", config::fmt_time(r.date));
-        println!("  operation: {} {} → {}", r.operation, r.from, r.to);
-        println!("  command:   {}", r.command.join(" "));
-        println!("  outcome:   {} — {}", r.outcome, r.detail.clone().unwrap_or_default());
-        println!("  duration:  {}", r.took());
-        println!("  rollback:  {}", r.rollback.as_ref().map(|c| c.join(" ")).unwrap_or_else(|| "not supported".into()));
-        let prev = history::previous_versions(&recs, &r.provider, &r.name);
-        if !prev.is_empty() {
-            println!("  previous versions: {}", prev.join(", "));
-        }
-        if !r.output_tail.is_empty() {
-            println!("\n{}", dim("── output (tail) ──"));
-            r.output_tail.iter().for_each(|l| println!("  {l}"));
-        }
-        return 0;
-    }
-    if let Some(id) = &args.rollback {
-        let Some(r) = find(id) else {
-            eprintln!("no history record `{id}`");
-            return 1;
-        };
-        let Some(cmd) = &r.rollback else {
-            eprintln!("{} {} has no supported rollback ({}).", red("✗"), r.name, r.provider);
-            return 1;
-        };
-        println!("Rollback {} {} → {}\n  command: {}", bold(&r.name), r.to, r.from, cmd.join(" "));
-        if !confirm("Proceed? [y/N] ") {
-            println!("Cancelled.");
-            return 0;
-        }
-        let ctx = Ctx::system(cfg);
-        let out = |l: &str| println!("  {}", dim(l));
-        return match executor::rollback(&ctx, &providers::registry(), &r, true, &h, &out) {
-            Ok(n) => {
-                println!("{} rollback {}: {}", if n.outcome == "success" { green("✓") } else { yellow("≈") }, n.outcome, n.detail.unwrap_or_default());
-                i32::from(n.outcome == "failed")
-            }
-            Err(e) => {
-                eprintln!("{} {e}", red("✗"));
-                1
-            }
-        };
+        return if args.undo.is_some() { undo(cfg, r, &h) } else { show_record(r, &recs, args.json) };
     }
     let f = history::Filter { category: args.categories.first().copied(), search: args.search.clone(), failed_only: args.failed };
-    let rows = history::filter(&recs, &f);
-    let rows: Vec<_> = if args.all { rows } else { rows.into_iter().take(args.limit).collect() };
+    let mut rows = history::filter(&recs, &f);
+    if !args.all {
+        rows.truncate(args.limit);
+    }
     if args.json {
         println!("{}", serde_json::to_string_pretty(&rows).unwrap());
         return 0;
     }
     if rows.is_empty() {
-        println!("No history yet.");
+        println!("{}", if recs.is_empty() { "Nothing here yet." } else { "No change matches." });
         return 0;
     }
+    let ids = rows.iter().map(|r| ui::width(&r.id)).max().unwrap_or(0);
+    let c = Cols::new(rows.iter().map(|r| (r.name.as_str(), r.from.as_str(), r.to.as_str())), cells() - ids - 11, 13);
+    let mut last = String::new();
     for r in rows {
-        let o = match r.outcome.as_str() {
-            "success" => green("✓ success  "),
-            "failed" => red("✗ failed   "),
-            "unverified" => yellow("≈ unverified"),
-            "already-current" => dim("= current  "),
-            _ => dim(format!("· {:<9}", r.outcome)),
-        };
-        println!(
-            "{} {} {} {} {} {}{}",
-            dim(config::fmt_time(r.date)),
-            pad(&r.name, 24),
-            pad(&format!("{} → {}", r.from, r.to), 26),
-            o,
-            dim(pad(&r.provider, 10)),
-            dim(&r.id),
-            if r.operation == "rollback" { cyan(" ↺") } else { String::new() }
-        );
+        let (day, time) = ui::day(r.date);
+        if day != last {
+            println!("{}{}", if last.is_empty() { "" } else { "\n" }, strong(&day));
+            last = day;
+        }
+        let mut line = vec![ui::glyph(&r.outcome), muted(format!(" {} ", ui::fit(&r.id, ids))), text(format!("{time}  "))];
+        line.extend(c.noted(c.row(text(r.name.clone()), &r.from, &r.to), text(ui::ending(r))));
+        say(line);
     }
-    println!("{}", dim("Details: upkeep history --show ID · rollback: upkeep history --rollback ID"));
+    println!("\n{}", dim("Details: upkeep history --show ID. Undo: upkeep history --undo ID."));
     0
 }
 
-fn print_plan(plan: &Plan) {
-    if plan.steps.is_empty() && plan.manual.is_empty() {
-        println!("{}", green("Nothing to do."));
-        return;
+fn show_record(r: &history::Record, recs: &[history::Record], json: bool) -> i32 {
+    if json {
+        println!("{}", serde_json::to_string_pretty(r).unwrap());
+        return 0;
     }
-    println!(
-        "\n{}  {} steps · {} stages · {} high risk · {} need a password · {} can be undone",
-        bold("Update Plan"),
-        plan.steps.len(),
-        plan.stages(),
-        plan.high_risk(),
-        plan.admin(),
-        plan.with_rollback()
-    );
-    let wn = width(plan.steps.iter().map(|s| s.update.name.as_str()), 32);
-    let wv = width(plan.steps.iter().flat_map(|s| [s.update.current.as_str(), s.update.latest.as_str()]), 20);
-    let (mut stage, mut tool) = (None, None);
-    for (i, s) in plan.steps.iter().enumerate() {
-        let u = &s.update;
-        if stage != Some(s.stage) {
-            println!("\n  {}", cyan(bold(format!("Stage {} of {}", s.stage + 1, plan.stages()))));
-            stage = Some(s.stage);
-            tool = None;
+    let mut title = vec![bold(format!("{} ", r.name))];
+    title.extend(ui::pair(&r.from, &r.to));
+    say(title);
+    let mut facts = ui::record(r);
+    let prev = history::previous_versions(recs, &r.provider, &r.name);
+    if !prev.is_empty() {
+        facts.push(ui::fact("Before", prev.join(", ")));
+    }
+    ui::facts(&facts, cells()).into_iter().for_each(say);
+    if !r.output_tail.is_empty() {
+        println!("\n{}", strong("Last output"));
+        r.output_tail.iter().for_each(|l| println!("  {l}"));
+    }
+    0
+}
+
+fn undo(cfg: Config, r: &history::Record, h: &History) -> i32 {
+    let Some(cmd) = &r.rollback else {
+        oops(&format!("This change to {} can't be undone.", r.name));
+        return 1;
+    };
+    paragraph(&format!("{} goes back from {} to {}. Upkeep runs: {}", r.name, ui::ver(&r.to), ui::ver(&r.from), cmd.join(" ")));
+    if !is_yes(&prompt("Undo? [y/N] ")) {
+        println!("Nothing was changed.");
+        return 0;
+    }
+    match executor::rollback(&Ctx::system(cfg), &providers::registry(), r, true, h, &|l| println!("  {}", dim(l))) {
+        Ok(n) => {
+            let what = if n.outcome == "success" { format!("{} is back to {}.", n.name, n.to) } else { format!("Undo of {} {}: {}", n.name, ui::word(&n.outcome), n.detail.unwrap_or_default()) };
+            say(vec![ui::glyph(&n.outcome), text(format!(" {what}"))]);
+            i32::from(n.outcome == "failed")
         }
-        if tool.as_ref() != Some(&u.provider) {
-            println!("  {}", dim(format!("  {}", u.provider)));
-            tool = Some(u.provider.clone());
-        }
-        println!(
-            "  {}  {} {}  {} {} {}  {}{}",
-            dim(format!("{:>3}", i + 1)),
-            risk_label(s.risk),
-            pad(&u.name, wn),
-            pad(&u.current, wv),
-            dim("→"),
-            pad(&u.latest, wv),
-            if u.rollback.is_some() { green("↺ undo   ") } else { dim("✗ no undo") },
-            if u.requires_admin { red("  ⚠ password") } else { String::new() }
-        );
-        // Low risk "patch/minor update" is already obvious from the versions: say why only when it matters.
-        let mut why: Vec<String> = s.linked_by.iter().map(|by| format!("needed by {by}")).collect();
-        if s.risk != Risk::Low {
-            why.extend(s.reasons.iter().cloned());
-        }
-        why.extend(u.notes.iter().cloned());
-        if !why.is_empty() {
-            println!("            {}", if s.risk == Risk::Low { dim(why.join("; ")) } else { yellow(format!("↳ {}", why.join("; "))) });
+        Err(e) => {
+            oops(&e);
+            1
         }
     }
-    if !plan.manual.is_empty() {
-        println!("\n  {}", yellow("Manual (Upkeep will not run these)"));
-        for u in &plan.manual {
-            println!("   • {} {} → {}  {}", u.name, u.current, u.latest, dim(u.hint.clone().unwrap_or_default()));
-        }
+}
+
+// ---------- plan ----------
+
+/// The step's reason to be read again after choosing: nobody marked it, or it costs something.
+fn second_thought(s: &Step) -> Option<String> {
+    let mut why: Vec<String> = s.linked_by.iter().map(|by| format!("added, {by} needs it")).collect();
+    if s.update.requires_admin || s.update.requires_restart || Section::of(&s.update) == Section::MayBreak {
+        why.extend(ui::reasons(&s.update));
     }
-    for w in &plan.warnings {
-        println!("  {} {w}", yellow("!"));
-    }
+    (!why.is_empty()).then(|| why.join(", "))
 }
 
 pub fn plan(cfg: Config, args: &Args) -> i32 {
     let ctx = Ctx::system(cfg);
     let reg = providers::registry();
-    let snap = scan(&ctx, &reg, args.json);
+    let snap = scan(&ctx, &reg, args);
     let sel: Vec<Update> = snap.updates.iter().filter(|u| in_scope(args, u.category, &u.name)).cloned().collect();
     let plan = planner::build(&sel, &snap.updates, &reg);
     if args.json {
         println!("{}", serde_json::to_string_pretty(&plan).unwrap());
-    } else {
-        print_plan(&plan);
-        println!("\n{}", dim("Preview only: nothing was changed. Use `upkeep update` to execute."));
+        remarks(&snap, args);
+        return 0;
     }
+    if plan.steps.is_empty() {
+        offer(&snap, args);
+        return 0;
+    }
+    say(bold(format!("Installing all of this would change {}, in this order", count(plan.steps.len(), "package"))));
+    print_costs(&plan);
+    println!();
+    let c = Cols::of(&plan.steps.iter().map(|s| &s.update).collect::<Vec<_>>(), cells() - 6);
+    for (i, s) in plan.steps.iter().enumerate() {
+        let u = &s.update;
+        let mut row = vec![muted(format!("{:>4}  ", i + 1))];
+        row.extend(c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), second_thought(s).map_or(ui::note(u), text)));
+        say(row);
+    }
+    updates_table(&plan.manual.iter().collect::<Vec<_>>()).into_iter().for_each(say);
+    println!("\nNothing was changed. Next: {}", strong("upkeep update"));
+    remarks(&snap, args);
     0
 }
+
+fn print_costs(plan: &Plan) {
+    paragraph(&ui::costs(plan).join(" "));
+    plan.warnings.iter().for_each(|w| remark(WARN, w));
+}
+
+// ---------- update ----------
 
 fn prompt(q: &str) -> String {
     print!("{q}");
@@ -392,171 +375,278 @@ fn is_yes(a: &str) -> bool {
     matches!(a.to_lowercase().as_str(), "y" | "yes" | "s" | "si" | "sì")
 }
 
-fn confirm(q: &str) -> bool {
-    is_yes(&prompt(q))
-}
-
-/// "1,3-5" / "all" -> indexes (0-based). Unknown tokens are an error, not ignored.
-pub fn parse_selection(s: &str, n: usize) -> Result<Vec<usize>, String> {
-    if s.eq_ignore_ascii_case("all") || s == "*" {
-        return Ok((0..n).collect());
-    }
-    let mut out = vec![];
-    for tok in s.split([',', ' ']).filter(|t| !t.is_empty()) {
+/// "routine", "all", "1,3-5", names, and "-" before any of them to leave it out: "all -3 -node".
+/// `ups` as numbered on screen. Anything not understood is an error, never ignored.
+fn parse_selection(s: &str, ups: &[&Update]) -> Result<Vec<usize>, String> {
+    let n = ups.len();
+    let up_to = |last: Section| (0..n).filter(|&i| Section::of(ups[i]) <= last).collect::<Vec<_>>();
+    let find = |tok: &str| -> Result<Vec<usize>, String> {
+        match tok.to_lowercase().as_str() {
+            "routine" => return Ok(up_to(Section::Routine)),
+            "all" => return Ok(up_to(Section::ReadFirst)),
+            _ => {}
+        }
+        let named: Vec<usize> = (0..n).filter(|&i| ups[i].name.eq_ignore_ascii_case(tok)).collect();
+        match named.len() {
+            0 => {}
+            1 => return Ok(named),
+            _ => return Err(format!("`{tok}` is in the list more than once: use its number.")),
+        }
         let (a, b) = tok.split_once('-').unwrap_or((tok, tok));
-        let unclear = || format!("I didn't understand `{tok}`: use numbers like 1,3-5, or `all`.");
-        let (a, b): (usize, usize) = (a.parse().map_err(|_| unclear())?, b.parse().map_err(|_| unclear())?);
+        let (Ok(a), Ok(b)) = (a.parse::<usize>(), b.parse::<usize>()) else {
+            return Err(format!("I didn't understand `{tok}`: use `routine`, `all`, names, or numbers like 1,3-5."));
+        };
         if a == 0 || b > n || a > b {
             return Err(format!("`{tok}` is not in the list: use numbers from 1 to {n}."));
         }
-        out.extend(a - 1..b);
+        Ok((a - 1..b).collect())
+    };
+    let toks: Vec<&str> = s.split([',', ' ']).filter(|t| !t.is_empty()).collect();
+    let (out, add): (Vec<&str>, Vec<&str>) = toks.into_iter().partition(|t| t.starts_with('-'));
+    if add.is_empty() && !out.is_empty() {
+        return Err(format!("Say what to start from, for example `all {}`.", out[0]));
     }
-    out.sort();
-    out.dedup();
-    Ok(out)
-}
-
-extern "C" fn on_sigint(_: libc::c_int) {
-    executor::INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let msg = b"\r\nStopping: the running steps finish, nothing new starts.\r\n";
-    // SAFETY: write is async-signal-safe.
-    unsafe { libc::write(2, msg.as_ptr().cast(), msg.len()) };
+    let mut v = vec![];
+    for t in add {
+        v.extend(find(t)?);
+    }
+    for t in out {
+        let gone = find(&t[1..])?;
+        v.retain(|i| !gone.contains(i));
+    }
+    v.sort();
+    v.dedup();
+    Ok(v)
 }
 
 pub fn update(cfg: Config, args: &Args) -> i32 {
     if !std::io::stdin().is_terminal() {
-        eprintln!("upkeep update needs an interactive terminal: every update requires explicit confirmation.");
+        oops("`upkeep update` needs a terminal: nothing is installed without your answer.");
         return 2;
     }
     let ctx = Ctx::system(cfg);
     let reg = providers::registry();
-    let snap = scan(&ctx, &reg, false);
-    let ups: Vec<&Update> = snap.updates.iter().filter(|u| in_scope(args, u.category, &u.name)).collect();
-    print_updates(&ups);
-    print_warnings(&snap);
+    let snap = scan(&ctx, &reg, args);
+    let ups = offer(&snap, args);
     if ups.is_empty() {
         return 0;
     }
-    let sel = loop {
-        println!("\n{}", bold("Which updates do you want?"));
-        println!("{}", dim("Type the numbers from the list (like 1,3-5), or `all`. Press Enter alone to cancel."));
+    println!("\n{}", strong("Install which ones?"));
+    paragraph("Type `routine`, `all` (without what may break your projects), names, or numbers like 1,3-5. Leave some out with a minus: `all -3`. Enter alone cancels.");
+    let chosen: Vec<Update> = loop {
         let s = prompt("> ");
         if s.is_empty() {
-            println!("Cancelled: nothing changed.");
+            println!("Nothing was changed.");
             return 0;
         }
-        match parse_selection(&s, ups.len()) {
-            Ok(v) => break v,
-            Err(e) => eprintln!("{} {e}", red("✗")),
+        match parse_selection(&s, &ups) {
+            Ok(v) if v.is_empty() => oops("That leaves nothing to install."),
+            Ok(v) => break v.into_iter().map(|i| ups[i].clone()).collect(),
+            Err(e) => oops(&e),
         }
     };
-    let chosen: Vec<Update> = sel.iter().map(|&i| ups[i].clone()).collect();
     let plan = planner::build(&chosen, &snap.updates, &reg);
-    print_plan(&plan);
-    if plan.steps.is_empty() {
-        return 0;
+    println!();
+    print_costs(&plan);
+    // The choice above is the consent. Ask again only about what it did not show.
+    let again: Vec<(&Step, String)> = plan.steps.iter().filter_map(|s| Some((s, second_thought(s)?))).collect();
+    if !again.is_empty() {
+        println!("\n{}", strong("Before you say yes"));
+        let c = Cols::of(&again.iter().map(|(s, _)| &s.update).collect::<Vec<_>>(), cells() - 2);
+        for (s, why) in &again {
+            let u = &s.update;
+            // The reason is why this is asked: whole, on its own line when the column is too short.
+            let fits = ui::width(why) <= c.note;
+            say(indent(2, Line::from(c.noted(c.row(text(u.name.clone()), &u.current, &u.latest), text(if fits { why.clone() } else { String::new() })))));
+            if !fits {
+                ui::wrap(why, cells() - 6).into_iter().for_each(|l| say(indent(6, Line::from(text(l)))));
+            }
+        }
+        if !is_yes(&prompt(&format!("\nInstall {}? [y/N] ", count(plan.steps.len(), "update")))) {
+            println!("Nothing was changed.");
+            return 0;
+        }
     }
-    // One question: high-risk steps are opted into by answering `all` instead of `y`.
-    let (n, high) = (plan.executable(false).len(), plan.high_risk());
-    let q = if high == 0 {
-        format!("\nInstall {n} update(s) now? [y/N] ")
-    } else {
-        format!("\nInstall {n} update(s) now? {} high-risk left out: answer `all` to include. [y/all/N] ", red(high.to_string()))
-    };
-    let a = prompt(&q);
-    let include_high = a.eq_ignore_ascii_case("all");
-    if !include_high && !is_yes(&a) {
-        println!("Cancelled: nothing changed.");
-        return 0;
-    }
-    let steps = plan.executable(include_high);
-    if steps.is_empty() {
-        println!("Nothing left to run: only high-risk updates were chosen. Answer `all` to install them.");
-        return 0;
-    }
+    let steps = plan.steps;
     let run = match executor::begin(&steps) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("{} {e}", red("✗"));
+            oops(&e);
             return 1;
         }
     };
-    let out = run_in_terminal(&ctx, &reg, &steps);
+    let out = run_in_terminal(&ctx, &reg, &steps, args.plain);
     drop(run);
-    report(&steps, &out)
+    report(&out)
 }
 
-/// Run steps in the plain terminal: live output, `sudo` asks for your password the normal way,
-/// Ctrl-C stops after the current step.
-pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[planner::Step]) -> Vec<Outcome> {
-    executor::INTERRUPTED.store(false, std::sync::atomic::Ordering::SeqCst);
-    unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
-    if steps.iter().any(|s| s.update.requires_admin) {
-        println!("{}", yellow("Some steps use sudo: type your password when asked. Ctrl-C stops those at once."));
+extern "C" fn on_sigint(_: libc::c_int) {
+    executor::INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// The run as the terminal shows it: a line stays for every update that ended, and below them a few
+/// lines that are drawn again and again say what is running.
+struct Screen {
+    run: Progress,
+    cols: Cols,
+    live: bool,
+    /// Lines of the moving part on screen now.
+    drawn: usize,
+    /// A step has the terminal and may be asking for the password: only its output is printed.
+    lent: bool,
+    told_stop: bool,
+}
+
+impl Screen {
+    fn new(steps: &[Step], live: bool) -> Screen {
+        Screen { run: Progress::new(steps), cols: ui::run_cols(steps, cells()), live, drawn: 0, lent: false, told_stop: false }
     }
-    println!("{}", dim(format!("Up to {} updates at once (downloads start early). Ctrl-C stops after the running steps.", executor::job_limit(&ctx.config, 0))));
-    let names: Vec<String> = steps.iter().map(|s| s.update.name.clone()).collect();
-    let n = steps.len();
-    // Parallel steps interleave: every line carries its step's name in a fixed-width column.
-    // Name column, then one marker column (▶ │ ✓ ✗), then text: every kind of line starts its text at the same column.
-    let w = width(names.iter().map(String::as_str).chain(["homebrew ×00"]), 22);
-    let lane = |g: &[usize]| paint(LANES[g[0] % LANES.len()], pad(&executor::label(steps, g), w));
-    let done = std::sync::atomic::AtomicUsize::new(0);
-    let events = |e: Event| match e {
-        Event::Phase(g, Phase::Installing) if g.len() == 1 => println!("  {} {} {}", lane(&g), cyan("▶"), dim("started")),
-        Event::Phase(g, Phase::Installing) => println!("  {} {} {}", lane(&g), cyan("▶"), dim(format!("started: {}", g.iter().map(|&i| names[i].as_str()).collect::<Vec<_>>().join(", ")))),
-        Event::Phase(..) | Event::Bytes(..) | Event::Terminal(..) => {}
-        Event::Current(i) => println!("  {} {} {}", lane(&[i]), cyan("▶"), dim("in progress")),
-        Event::Line(g, l) => println!("  {} {} {}", lane(&g), dim("│"), dim(l.trim_end())),
-        Event::Finished(i, o, _) => {
-            let k = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            println!("  {} {} {}  {}", lane(&[i]), icon(&o), bold(o.detail()), dim(format!("{k}/{n} done")));
+
+    /// shortcut: a window made narrower wraps the old lines and leaves some behind, count wrapped lines if it bothers.
+    fn erase(&mut self) -> String {
+        match std::mem::take(&mut self.drawn) {
+            0 => String::new(),
+            n => format!("\r\x1b[{n}A\x1b[J"),
         }
+    }
+
+    /// In one write, or the terminal shows it half done.
+    fn draw(&mut self, tick: usize) {
+        let mut out = self.erase();
+        if self.live && !self.lent {
+            let rows = terminal::size().map_or(24, |(_, h)| h as usize);
+            let lines = running(&self.run, cells() - 1, rows.saturating_sub(2), tick, executor::INTERRUPTED.load(Ordering::SeqCst));
+            self.drawn = lines.len();
+            lines.iter().for_each(|l| out += &format!("{}\n", ui::ansi(l, color(true))));
+        }
+        print!("{out}");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn event(&mut self, e: Event) {
+        print!("{}", self.erase());
+        match &e {
+            Event::Terminal(i, lent) => {
+                self.lent = *lent;
+                if *lent {
+                    let name = &self.run.steps[*i].update.name;
+                    println!("{}", strong(format!("{name}: type your Mac password if asked. Ctrl-C stops it at once.")));
+                }
+            }
+            Event::Line(_, l) if self.lent => println!("  {}", dim(l.trim_end())),
+            Event::Phase(g, p @ (Phase::Downloading | Phase::Installing)) if !self.live && self.run.tasks[g[0]].phase != *p => {
+                let who: Vec<&str> = g.iter().map(|&i| self.run.steps[i].update.name.as_str()).collect();
+                println!("{}: {}", if *p == Phase::Downloading { "downloading" } else { "installing" }, who.join(", "));
+            }
+            _ => {}
+        }
+        let ended = if let Event::Finished(i, ..) = &e { Some(*i) } else { None };
+        self.run.apply(e);
+        if let Some(i) = ended {
+            say(ui::step_line(&self.run, i, &self.cols, cells() - 1, 0));
+        }
+        self.draw(0);
+    }
+
+    fn tick(&mut self, tick: usize) {
+        if self.lent {
+            return;
+        }
+        if self.live {
+            if tick.is_multiple_of(10) {
+                ui::show_progress(&self.run);
+            }
+            self.draw(tick);
+        } else if executor::INTERRUPTED.load(Ordering::SeqCst) && !std::mem::replace(&mut self.told_stop, true) {
+            println!("stopping: what is running finishes, nothing new starts");
+        }
+    }
+}
+
+/// One line per running command, at most `h` lines, then the totals.
+fn running(run: &Progress, w: usize, h: usize, tick: usize, stopping: bool) -> Vec<Line<'static>> {
+    let commands = run.commands();
+    let line = |g: &executor::Group| {
+        let (name, state) = run.command(g);
+        ui::spread(vec![ui::spinner(tick), bold(format!(" {name}  ")), text(state)], vec![muted(ui::secs(run.spent(g[0])))], w)
     };
-    let out = executor::execute(ctx, reg, steps, true, &Control::default(), &History::open(), &events);
+    let mut v: Vec<Line> = commands.iter().take(h.saturating_sub(1)).map(line).collect();
+    let bad = run.count("failed");
+    let totals = format!("{} of {} done{}  {}", run.finished(), run.steps.len(), if bad > 0 { format!(", {bad} failed") } else { String::new() }, ui::secs(run.time()));
+    let hint = if stopping { "Stopping: nothing new starts" } else { "Ctrl-C stops after what is running" };
+    v.push(ui::spread(vec![text(totals)], vec![muted(hint)], w));
+    v
+}
+
+/// Run steps in the plain terminal: `sudo` asks for your password the normal way, Ctrl-C stops after
+/// the running steps.
+pub fn run_in_terminal(ctx: &Ctx, reg: &[Box<dyn Provider>], steps: &[Step], plain: bool) -> Progress {
+    executor::INTERRUPTED.store(false, Ordering::SeqCst);
+    unsafe { libc::signal(libc::SIGINT, on_sigint as *const () as libc::sighandler_t) };
+    let live = !plain && std::io::stdout().is_terminal() && std::env::var("TERM").is_ok_and(|t| t != "dumb");
+    let screen = Mutex::new(Screen::new(steps, live));
+    let over = AtomicBool::new(false);
+    println!();
+    let out = std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut tick = 0;
+            while !over.load(Ordering::SeqCst) {
+                screen.lock().unwrap().tick(tick);
+                tick += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let out = executor::execute(ctx, reg, steps, true, &Control::default(), &History::open(), &|e| screen.lock().unwrap().event(e));
+        over.store(true, Ordering::SeqCst);
+        out
+    });
     unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
-    out
+    // The app can start another run after this one.
+    executor::INTERRUPTED.store(false, Ordering::SeqCst);
+    let mut s = screen.into_inner().unwrap();
+    print!("{}", s.erase());
+    s.run.finish(out);
+    if live {
+        ui::clear_progress();
+        ui::notify_end(&s.run);
+    }
+    s.run
 }
 
-/// Per-step name colors in interleaved output (no red/green: those mean failed/succeeded).
-const LANES: [&str; 6] = ["36", "35", "34", "33", "96", "95"];
-
-fn icon(o: &Outcome) -> String {
-    match o {
-        Outcome::Success(_) => green("✓"),
-        Outcome::Unverified(_) => yellow("≈"),
-        Outcome::AlreadyCurrent(_) => dim("="),
-        Outcome::Failed(_) => red("✗"),
-        Outcome::Skipped(_) => yellow("↷"),
-        Outcome::NotRun => dim("·"),
+/// How it went, what failed last and in full. Returns the exit code.
+pub fn report(run: &Progress) -> i32 {
+    let w = cells();
+    println!();
+    say(vec![bold(ui::capital(&run.summary())), muted(format!("  in {}", ui::secs(run.time())))]);
+    let restart = run.needs_restart();
+    if !restart.is_empty() {
+        remark(WARN, &format!("Restart your Mac to finish: {}. Upkeep never restarts it for you.", ui::names(&restart, 3)));
     }
-}
-
-pub fn report(steps: &[planner::Step], out: &[Outcome]) -> i32 {
-    let names: Vec<String> = steps.iter().map(|s| s.update.name.clone()).collect();
-    let c = |k: &str| out.iter().filter(|o| o.key() == k).count();
-    println!(
-        "\n{}  {} updated · {} unverified · {} already current · {} failed · {} skipped · {} not run",
-        bold("Report"),
-        green(c("success").to_string()),
-        yellow(c("unverified").to_string()),
-        c("already-current"),
-        red(c("failed").to_string()),
-        c("skipped"),
-        c("not-run")
-    );
-    for (n, o) in names.iter().zip(out).filter(|(_, o)| !matches!(o, Outcome::Success(_) | Outcome::AlreadyCurrent(_))) {
-        println!("  {} {n}: {}", icon(o), o.detail());
+    // Worst last: that is what is still on screen at the end.
+    for key in ui::ENDINGS.iter().rev().filter(|k| !matches!(**k, "success" | "already-current")) {
+        let ended: Vec<usize> = (0..run.steps.len()).filter(|&i| run.tasks[i].outcome.as_ref().is_some_and(|o| o.key() == *key)).collect();
+        if ended.is_empty() {
+            continue;
+        }
+        println!("\n{}", strong(ui::capital(ui::word(key))));
+        for i in ended {
+            let (u, t) = (&run.steps[i].update, &run.tasks[i]);
+            let o = t.outcome.as_ref().unwrap();
+            say(vec![ui::glyph(key), text(format!(" {}", u.name))]);
+            if !matches!(o, Outcome::NotRun) {
+                ui::wrap(&o.detail(), w - 4).into_iter().for_each(|l| say(indent(4, Line::from(text(l)))));
+            }
+            let Some(r) = t.record.as_ref().filter(|_| matches!(o, Outcome::Failed(_))) else { continue };
+            println!("    {}", dim(format!("$ {}", r.command.join(" "))));
+            r.output_tail[r.output_tail.len().saturating_sub(10)..].iter().for_each(|l| println!("    {}", dim(l.trim_end())));
+            println!("    All of it: upkeep history --show {}", r.id);
+        }
     }
-    if steps.iter().zip(out).any(|(s, o)| s.update.requires_restart && matches!(o, Outcome::Success(_) | Outcome::Unverified(_))) {
-        println!("{}", yellow("⟳ Restart the Mac to finish installing the system update(s). Upkeep never restarts it for you."));
-    }
-    println!("{}", dim("Saved to history: `upkeep history`."));
-    i32::from(c("failed") > 0)
+    i32::from(run.count("failed") > 0)
 }
 
 pub fn doctor(cfg: Config) -> i32 {
-    let ok = |b: bool| if b { green("✓") } else { red("✗") };
+    let ok = |b: bool| if b { show(GOOD, "✓") } else { show(BAD, "✗") };
     let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let ctx = Ctx::system(cfg.clone());
     let on_path = ctx.runner.which("upkeep");
@@ -567,9 +657,9 @@ pub fn doctor(cfg: Config) -> i32 {
     let mut fails = 0;
     let mut line = |good: bool, what: &str, detail: String| {
         fails += i32::from(!good);
-        println!("  {} {} {}", ok(good), pad(what, 22), dim(detail));
+        println!("  {} {} {}", ok(good), ui::fit(what, 22), dim(detail));
     };
-    println!("{} {}\n", bold("upkeep doctor"), dim(format!("v{}", crate::model::VERSION)));
+    println!("{} {}\n", strong("upkeep doctor"), dim(format!("v{}", crate::model::VERSION)));
     line(true, "binary", exe.clone());
     line(std::env::consts::ARCH == "aarch64", "architecture", format!("{} (native Apple Silicon build: {})", std::env::consts::ARCH, std::env::consts::ARCH == "aarch64"));
     line(same, "`upkeep` on PATH", on_path.unwrap_or_else(|| "not found — add the install dir to PATH".into()));
@@ -579,12 +669,12 @@ pub fn doctor(cfg: Config) -> i32 {
     line(std::io::stdout().is_terminal(), "terminal", format!("TERM={}", std::env::var("TERM").unwrap_or_default()));
     let src = std::fs::read_to_string(config::path(config::SOURCE)).unwrap_or_default();
     line(!src.trim().is_empty(), "self-update source", if src.trim().is_empty() { "not recorded (install with install.sh)".into() } else { format!("{} (auto-update {})", src.trim(), if cfg.auto_self_update { "on" } else { "off" }) });
-    println!("\n{}", bold("Providers"));
+    println!("\n{}", strong("Providers"));
     for p in providers::registry() {
         let en = cfg.enabled(p.id());
         let av = p.available(&ctx);
-        let state = if !en { dim("disabled") } else if av { green("available") } else { dim("not installed") };
-        println!("  {} {} {} {state}", if av && en { green("●") } else { dim("○") }, pad(p.name(), 24), dim(pad(p.category().title(), 14)));
+        let state = if !en { dim("disabled") } else if av { "available".into() } else { dim("not installed") };
+        println!("  {} {} {} {state}", if av && en { show(GOOD, "●") } else { dim("○") }, ui::fit(p.name(), 24), dim(ui::fit(p.category().title(), 14)));
     }
     if fails == 0 { 0 } else { 1 }
 }
@@ -598,16 +688,16 @@ pub fn self_update() -> i32 {
     }
     let git = std::path::Path::new(src).join(".git").exists();
     println!("Self-update from {src}:\n  {}  cargo build --release\n  install over {}", if git { "git pull --ff-only" } else { "(no git: rebuild local sources)" }, std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default());
-    if !confirm("Proceed? [y/N] ") {
+    if !is_yes(&prompt("Proceed? [y/N] ")) {
         return 0;
     }
     let run = |args: &[&str]| std::process::Command::new(args[0]).args(&args[1..]).current_dir(src).status().is_ok_and(|s| s.success());
     if git && !run(&["git", "pull", "--ff-only"]) {
-        eprintln!("{} git pull failed; nothing installed.", red("✗"));
+        eprintln!("{} git pull failed; nothing installed.", show(BAD, "✗"));
         return 1;
     }
     if !run(&["./install.sh"]) {
-        eprintln!("{} build/install failed; previous version kept.", red("✗"));
+        eprintln!("{} build/install failed; previous version kept.", show(BAD, "✗"));
         return 1;
     }
     0
@@ -616,14 +706,56 @@ pub fn self_update() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::planner::Risk;
+
+    fn up(name: &str, provider: &str, cur: &str, new: &str) -> Update {
+        Update { name: name.into(), provider: provider.into(), current: cur.into(), latest: new.into(), support: Support::Supported, command: Some(vec!["true".into()]), ..Default::default() }
+    }
 
     #[test]
-    fn selection_parsing() {
-        assert_eq!(parse_selection("1,3-5", 6).unwrap(), vec![0, 2, 3, 4]);
-        assert_eq!(parse_selection("all", 3).unwrap(), vec![0, 1, 2]);
-        assert_eq!(parse_selection("2 2", 3).unwrap(), vec![1]);
-        assert!(parse_selection("0", 3).is_err());
-        assert!(parse_selection("4", 3).is_err());
-        assert!(parse_selection("x", 3).is_err());
+    fn selection_by_word_number_and_name() {
+        let mut v = [up("gh", "homebrew", "1.0", "1.1"), up("visual-studio-code", "homebrew", "1.0", "1.1"), up("ffmpeg", "homebrew", "7.0", "8.0"), up("node", "homebrew", "24.0", "25.0"), up("node", "npm", "24.0", "25.0")];
+        (v[3].is_runtime, v[4].is_runtime) = (true, true);
+        let ups: Vec<&Update> = v.iter().collect();
+        let sel = |s: &str| parse_selection(s, &ups);
+        assert_eq!(sel("routine").unwrap(), [0, 1]);
+        assert_eq!(sel("all").unwrap(), [0, 1, 2], "never what may break projects");
+        assert_eq!(sel("all 4").unwrap(), [0, 1, 2, 3], "that is chosen by hand");
+        assert_eq!(sel("1,3-4 3").unwrap(), [0, 2, 3]);
+        assert_eq!(sel("GH, visual-studio-code").unwrap(), [0, 1], "a dash in a name is not a range");
+        assert_eq!(sel("-1 all -visual-studio-code").unwrap(), [2]);
+        assert_eq!(sel("1-4 -2-3").unwrap(), [0, 3]);
+        assert_eq!(sel("1 -1").unwrap(), [0; 0]);
+        for bad in ["0", "6", "3-1", "x", "-1", "node", "all -x", "1-", "--"] {
+            assert!(sel(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn asked_again_only_about_what_the_list_did_not_settle() {
+        let step = |u: Update, by: Option<&str>| Step { update: u, risk: Risk::Low, reasons: vec![], linked_by: by.map(String::from), stage: 0 };
+        assert_eq!(second_thought(&step(up("gh", "homebrew", "1.0", "1.1"), None)), None);
+        assert_eq!(second_thought(&step(up("ffmpeg", "homebrew", "7.0", "8.0"), None)), None);
+        assert_eq!(second_thought(&step(up("x264", "homebrew", "1.0", "1.1"), Some("ffmpeg"))).unwrap(), "added, ffmpeg needs it");
+        let mut u = up("macOS", "softwareupdate", "27.1", "27.2");
+        u.requires_admin = true;
+        assert!(second_thought(&step(u, None)).unwrap().contains("password"));
+        let mut u = up("node", "homebrew", "24.0", "25.0");
+        u.is_runtime = true;
+        assert!(second_thought(&step(u, None)).is_some());
+    }
+
+    #[test]
+    fn the_moving_part_fits_the_window() {
+        let steps: Vec<Step> = (0..12).map(|i| Step { update: up(&format!("a-package-with-a-long-name-{i}"), "npm", "1.0", "1.1"), risk: Risk::Low, reasons: vec![], linked_by: None, stage: 0 }).collect();
+        let mut run = Progress::new(&steps);
+        (0..12).for_each(|i| run.apply(Event::Phase([i].into(), Phase::Installing)));
+        for w in [39, 79, 109] {
+            let v = running(&run, w, 5, 0, false);
+            assert_eq!(v.len(), 5);
+            assert!(v.iter().all(|l| l.width() <= w), "{v:?}");
+            assert!(v[4].to_string().starts_with("0 of 12 done"));
+        }
+        assert!(running(&run, 80, 20, 0, true)[12].to_string().contains("Stopping"));
     }
 }

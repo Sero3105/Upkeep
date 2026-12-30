@@ -31,13 +31,13 @@ pub fn assess(u: &Update) -> (Risk, Vec<String>) {
         raise(Risk::Medium, "older than the version you have".into(), &mut risk);
     }
     match b {
-        Bump::Major | Bump::Minor if u.is_runtime => raise(Risk::High, "new version of a language: your projects may need changes".into(), &mut risk),
+        Bump::Major | Bump::Minor if u.is_runtime => raise(Risk::High, "new language version, projects may need changes".into(), &mut risk),
         Bump::Major => raise(Risk::Medium, "new major version".into(), &mut risk),
         Bump::Unknown => raise(Risk::Medium, "can't tell how big this update is".into(), &mut risk),
         _ => {}
     }
     if u.dependents.len() >= 5 {
-        raise(Risk::Medium, format!("used by {} other packages", u.dependents.len()), &mut risk);
+        raise(Risk::Medium, format!("used by {} others", u.dependents.len()), &mut risk);
     }
     if u.notes.iter().any(|n| n.contains("externally managed")) {
         raise(Risk::Medium, "shared with Homebrew's Python".into(), &mut risk);
@@ -72,21 +72,8 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn high_risk(&self) -> usize {
-        self.steps.iter().filter(|s| s.risk == Risk::High).count()
-    }
-    pub fn admin(&self) -> usize {
-        self.steps.iter().filter(|s| s.update.requires_admin).count()
-    }
     pub fn with_rollback(&self) -> usize {
         self.steps.iter().filter(|s| s.update.rollback.is_some()).count()
-    }
-    pub fn stages(&self) -> usize {
-        self.steps.iter().map(|s| s.stage + 1).max().unwrap_or(0)
-    }
-    /// High-risk steps only run after their own explicit confirmation.
-    pub fn executable(&self, include_high: bool) -> Vec<Step> {
-        self.steps.iter().filter(|s| include_high || s.risk != Risk::High).cloned().collect()
     }
 }
 
@@ -167,7 +154,7 @@ fn conflicts(plan: &mut Plan) {
     let has = |p: &str, n: &str| plan.steps.iter().any(|s| s.update.provider == p && (s.update.name == n || n == "*"));
     let mut w = vec![];
     if has("homebrew", "node") && plan.steps.iter().any(|s| s.update.provider == "npm" && s.update.is_self_update) {
-        w.push("`brew upgrade node` reinstalls its bundled npm: the npm self-update runs after it and is re-applied.".to_string());
+        w.push("Installing node also puts back the npm that comes with it, so npm is updated after node.".to_string());
     }
     for rt in ["node", "python@3", "ruby"] {
         let upgrading = plan.steps.iter().any(|s| s.update.provider == "homebrew" && s.update.name.starts_with(rt));
@@ -177,11 +164,8 @@ fn conflicts(plan: &mut Plan) {
             _ => "pip",
         };
         if upgrading && has(pkg, "*") {
-            w.push(format!("{rt} is upgraded in an earlier stage; {pkg} packages run afterwards against the new runtime."));
+            w.push(format!("{rt} is updated first; the {pkg} packages come after it and use the new version."));
         }
-    }
-    if plan.admin() > 0 {
-        w.push(format!("{} step(s) need your administrator password: Upkeep runs them in the terminal so you can type it (sudo).", plan.admin()));
     }
     plan.warnings.extend(w);
 }
@@ -288,7 +272,6 @@ mod tests {
         assert_eq!(plan.steps[0].stage, 0);
         assert_eq!(plan.steps[2].stage, 1, "npm runs after homebrew");
         assert_eq!(plan.manual.len(), 1);
-        assert_eq!(plan.stages(), 2);
         let both = build(&[all[0].clone(), all[1].clone()], &all, &registry());
         assert!(both.steps.iter().all(|s| s.linked_by.is_none()), "user-selected deps are not 'linked'");
     }
@@ -305,16 +288,5 @@ mod tests {
         assert!(tight(10 * GB, &big).is_some() && tight(20 * GB, &big).is_none() && tight(2 * GB, &small).is_some());
         assert_eq!((bytes("1031 MB"), bytes("?")), (Some(1_031_000_000), None));
         assert!(free_space().is_some());
-    }
-
-    #[test]
-    fn high_risk_needs_explicit_inclusion() {
-        let mut big = up("homebrew", "node", "24.0", "25.0");
-        big.is_runtime = true;
-        let small = up("homebrew", "gh", "2.1", "2.2");
-        let plan = build(&[big.clone(), small.clone()], &[big, small], &registry());
-        assert_eq!(plan.high_risk(), 1);
-        assert_eq!(plan.executable(false).len(), 1);
-        assert_eq!(plan.executable(true).len(), 2);
     }
 }

@@ -15,6 +15,10 @@ fn hex(c: Color, default: &str) -> String {
     match c {
         Color::Reset => default.into(),
         Color::Black => BG.into(),
+        Color::Red => "#ff7b72".into(),
+        Color::Green => "#3fb950".into(),
+        Color::Yellow => "#d29922".into(),
+        Color::Blue => "#58a6ff".into(),
         Color::Rgb(r, g, b) => rgb(r, g, b),
         Color::Indexed(n) if n >= 232 => {
             let v = 8 + 10 * (n - 232);
@@ -70,10 +74,17 @@ fn svg(buf: &Buffer, title: &str) -> String {
                 text.push_str(d.symbol());
                 x += 1;
             }
+            let (mut fg, mut bg) = (hex(fg, FG), hex(bg, BG));
+            if m.contains(Modifier::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if m.contains(Modifier::DIM) {
+                fg = "#7d8590".into();
+            }
             let (px, py) = (start as f64 * cw, y as f64 * ch);
             let n = (x - start) as f64;
-            if bg != Color::Reset {
-                s += &format!(r#"<rect x="{px}" y="{py}" width="{}" height="{ch}" fill="{}"/>"#, n * cw, hex(bg, BG));
+            if bg != BG {
+                s += &format!(r#"<rect x="{px}" y="{py}" width="{}" height="{ch}" fill="{}"/>"#, n * cw, bg);
             }
             // One <text> per word at its exact column: renderers collapse spaces, monospace keeps the rest aligned.
             let weight = if m.contains(Modifier::BOLD) { r#" font-weight="700""# } else { "" };
@@ -89,12 +100,12 @@ fn svg(buf: &Buffer, title: &str) -> String {
                 if word.chars().all(|c| c == '│') {
                     // Box verticals as continuous lines: font glyphs leave gaps between rows.
                     for k in 0..j - i {
-                        s += &format!(r#"<rect x="{}" y="{py}" width="1.2" height="{ch}" fill="{}"/>"#, px + (i + k) as f64 * cw + cw / 2.0 - 0.6, hex(fg, FG));
+                        s += &format!(r#"<rect x="{}" y="{py}" width="1.2" height="{ch}" fill="{}"/>"#, px + (i + k) as f64 * cw + cw / 2.0 - 0.6, fg);
                     }
                     i = j;
                     continue;
                 }
-                s += &format!(r#"<text x="{}" y="{}" fill="{}"{weight}>{}</text>"#, px + i as f64 * cw, py + ch * 0.75, hex(fg, FG), esc(&word));
+                s += &format!(r#"<text x="{}" y="{}" fill="{}"{weight}>{}</text>"#, px + i as f64 * cw, py + ch * 0.75, fg, esc(&word));
                 i = j;
             }
             s.push('\n');
@@ -154,7 +165,7 @@ fn demo() -> App {
     mac.download_size = Some("6.9 GB".into());
     mac.notes = vec!["recommended by Apple".into()];
     ups.push(mac);
-    let st = |id: &str, name: &str, n: usize, u: usize, d: f64| ProviderStatus { id: id.into(), name: name.into(), available: true, enabled: true, duration: d, installed: n, updates: u, error: None };
+    let st = |id: &str, name: &str, n: usize, u: usize, d: f64| ProviderStatus { id: id.into(), name: name.into(), available: true, enabled: true, duration: d, installed: n, updates: u, ..Default::default() };
     let mut providers = vec![
         st("homebrew", "Homebrew", 184, 8, 2.1),
         st("apps", "Applications", 41, 1, 1.4),
@@ -176,6 +187,8 @@ fn demo() -> App {
     }
     app.snap = Snapshot { date: config::now() - 120, installed, updates: ups, providers, ..Default::default() };
     app.reg = Arc::new(providers::registry().into_iter().filter(|p| app.snap.providers.iter().any(|s| s.id == p.id())).collect());
+    (app.sel, app.known) = Default::default();
+    app.mark_new();
     app.health = Some(Report {
         score: 84,
         issues: vec![
@@ -209,54 +222,32 @@ fn shot(app: &mut App, name: &str, title: &str) {
 #[ignore = "writes README assets"]
 fn screenshots() {
     let mut app = demo();
-    app.tab = Tab::Dashboard;
-    shot(&mut app, "dashboard", "upkeep");
-    app.tab = Tab::Updates;
-    for id in ["homebrew:gh", "homebrew:git", "homebrew:openssl@3", "npm:npm", "npm:typescript", "uv:ruff"] {
-        app.sel.insert(id.into());
-    }
-    app.ustate.select(Some(4));
-    shot(&mut app, "updates", "upkeep — Updates");
+    app.ucur.at = 2;
+    shot(&mut app, "updates", "upkeep");
     app.tab = Tab::Health;
-    app.hstate.select(Some(0));
-    shot(&mut app, "health", "upkeep — Health");
+    shot(&mut app, "health", "upkeep");
     app.tab = Tab::Updates;
-    app.make_plan();
-    shot(&mut app, "plan", "upkeep — Review");
-    app.start_exec_for_demo();
-    shot(&mut app, "exec", "upkeep — Review");
-}
-
-impl App {
-    /// Frozen mid-run execution state (no thread, nothing executed).
-    fn start_exec_for_demo(&mut self) {
-        let steps = self.plan.as_ref().unwrap().executable(false);
-        let n = steps.len();
-        let mut outcomes = vec![None; n];
-        outcomes[0] = Some(Outcome::AlreadyCurrent("2.82.1".into()));
-        outcomes[1] = Some(Outcome::Success("3.6.0".into()));
-        outcomes[2] = Some(Outcome::Success("2.51.1".into()));
-        let log = [
-            (0, "■ already at 2.82.1"),
-            (1, "==> Upgrading openssl@3 3.5.3 -> 3.6.0"),
-            (1, "==> Pouring openssl@3--3.6.0.arm64_tahoe.bottle.tar.gz"),
-            (1, "■ now 3.6.0"),
-            (2, "==> Upgrading git 2.51.0 -> 2.51.1"),
-            (2, "■ now 2.51.1"),
-            (3, "changed 14 packages in 3s"),
-            (3, "31 packages are looking for funding"),
-        ];
-        self.exec = Some(Exec {
-            steps,
-            outcomes,
-            running: [3].into(),
-            log: log.iter().map(|&(i, s)| ([i].into(), s.to_string())).collect(),
-            control: Arc::new(Control::default()),
-            done: false,
-            started: Instant::now() - Duration::from_secs(47),
-            elapsed: Duration::ZERO,
-            state: ListState::default().with_selected(Some(3)),
-        });
-        self.tick = 3;
+    app.sel.extend(["homebrew:google-chrome", "homebrew:openssl@3"].map(String::from));
+    app.review();
+    shot(&mut app, "review", "upkeep");
+    // Frozen mid-run: no thread, nothing executed.
+    let steps = app.plan.as_ref().unwrap().steps.clone();
+    let at = |n: &str| steps.iter().position(|s| s.update.name == n).unwrap();
+    let mut run = Progress::new(&steps);
+    let brew: executor::Group = (0..steps.len()).filter(|&i| steps[i].update.provider == "homebrew").collect();
+    run.apply(ExecEvent::Phase(brew.clone(), executor::Phase::Installing));
+    for n in ["openssl@3", "gh"] {
+        run.apply(ExecEvent::Finished(at(n), Outcome::Success(steps[at(n)].update.latest.clone()), Box::default()));
     }
+    run.apply(ExecEvent::Current(at("git")));
+    for l in ["==> Pouring git--2.51.1.arm64_tahoe.bottle.tar.gz", "🍺  /opt/homebrew/Cellar/git/2.51.1: 1,732 files, 57.2MB"] {
+        run.apply(ExecEvent::Line(brew.clone(), l.into()));
+    }
+    run.apply(ExecEvent::Phase([at("ruff")].into(), executor::Phase::Downloading));
+    run.started -= Duration::from_secs(47);
+    let mut x = Exec::new(run);
+    x.cur.at = at("git");
+    app.exec = Some(x);
+    app.tick = 3;
+    shot(&mut app, "exec", "upkeep");
 }

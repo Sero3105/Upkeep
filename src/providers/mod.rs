@@ -36,6 +36,10 @@ pub trait Provider: Send + Sync {
     fn cache_secs(&self) -> u64 {
         0
     }
+    /// Never asked by an ordinary check, "check again" included: only by `Ask::on_request`.
+    fn on_request(&self) -> bool {
+        false
+    }
     /// "Check again": forget how recently this provider's lists were downloaded.
     fn expire(&self) {}
     /// Installed version right now, for pre-checks and post-update verification. None = can't verify.

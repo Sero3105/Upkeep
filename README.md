@@ -17,7 +17,7 @@ and runtimes, with a dependency-aware plan, risk analysis, history and rollback.
 
 [Features](#features) · [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Safety](#safety)
 
-<img src="assets/screens/dashboard.png" alt="Upkeep dashboard" width="900">
+<img src="assets/screens/updates.png" alt="Upkeep" width="900">
 
 </div>
 
@@ -38,47 +38,47 @@ anything and never uses `sudo` behind your back.
 <tr>
 <td width="50%" valign="top">
 
-**Update Manager**<br>
-One list across every source, with installed and available version, source, risk,
-admin/restart flags and whether Upkeep can run it or you must do it by hand.
+**One list**<br>
+Every update from every source, grouped by how much attention it deserves: *routine* ones are
+already marked, *read first* says why, *may break your projects* is only marked by hand.
 
 </td>
 <td width="50%" valign="top">
 
 **Review**<br>
-Pulls in required dependencies, orders steps (dependencies first, package managers
-after the runtimes they run on), rates risk with reasons and leaves high-risk steps out unless you opt in.
+Press `enter` to see what will happen: what can be undone, what asks for your password, what was
+added because another update needs it. Nothing has changed until you press `i`.
 
 </td>
 </tr>
 <tr>
 <td><img src="assets/screens/updates.png" alt="Updates"></td>
-<td><img src="assets/screens/plan.png" alt="Review screen"></td>
+<td><img src="assets/screens/review.png" alt="Review screen"></td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-**Live execution**<br>
-Streaming output, skip or stop a step, controlled abort. Each result is verified by
-re-reading the installed version: an exit code alone is never reported as success.
+**Install**<br>
+One line per update, with the output of the chosen one below. Skip one, or stop. Each result is
+verified by re-reading the installed version: an exit code alone is never reported as success.
 
 </td>
 <td width="50%" valign="top">
 
 **Health**<br>
-A 0–100 score with Critical / Warning / Info / Healthy findings, each with the cause,
-the risk and a suggested fix. Fixes are suggested, never applied for you.
+Problems with this Mac's software, each with what was found, how to fix it and what happens
+otherwise. Fixes are suggested, never applied for you.
 
 </td>
 </tr>
 <tr>
-<td><img src="assets/screens/exec.png" alt="Execution"></td>
+<td><img src="assets/screens/exec.png" alt="Install screen"></td>
 <td><img src="assets/screens/health.png" alt="Health screen"></td>
 </tr>
 </table>
 
-Also: persistent **update history** with search and filters, **rollback** where the
-package manager supports it, per-package **exclusions**, enable/disable **providers**,
+Also: persistent **update history** with search and filters, **undo** where the
+package manager supports it, updates to **ignore**, **sources** to turn on or off,
 and every command available as plain CLI with `--json` output.
 
 ### What it covers
@@ -89,7 +89,7 @@ and every command available as plain CLI with `--json` output.
 | Mac App Store | [`mas`](https://github.com/mas-cli/mas) | ✅ | — |
 | macOS, security updates, Xcode CLT | `softwareupdate --list` | ✅ sudo¹ | — |
 | **Any app in /Applications**, even installed by hand | the vendor's Sparkle feed, else the Homebrew cask catalog | ✅ verified² | ✅ |
-| Microsoft Office, Edge, Teams | Microsoft AutoUpdate (`msupdate`) | ✅ | — |
+| Microsoft Office, Edge, Teams | Microsoft AutoUpdate (`msupdate`), only when you ask⁴ | ✅ | — |
 | npm · pnpm (global) | `outdated --json` | ✅ | ✅ |
 | pip | `pip list --outdated` (Homebrew Python included, rated MED) | ✅ | ✅ |
 | uv tools | `uv tool list --outdated` | ✅ | ✅ |
@@ -103,7 +103,8 @@ and every command available as plain CLI with `--json` output.
 
 <sub>¹ you type your password at the normal `sudo` prompt; Upkeep never restarts the Mac, it tells you when to.
 ² installed only if the download has the same bundle id, a valid signature **from the same developer (Team ID)** as the installed app, and passes Gatekeeper/notarization. The previous version is kept for rollback.
-³ every installed version is listed separately (Java 17, 21 and 25 are three entries); none is ever removed.</sub>
+³ every installed version is listed separately (Java 17, 21 and 25 are three entries); none is ever removed.
+⁴ press `m` in the app, or add `--microsoft`: with automatic updates on, just looking can make Microsoft AutoUpdate install them.</sub>
 
 ## Install
 
@@ -122,17 +123,17 @@ upkeep doctor                                    # checks the installation
 **Upkeep updates itself.** On launch it checks whether its source directory changed or the
 git upstream has new commits (fetched at most every 6 hours). If so, it rebuilds, swaps the
 binary atomically and re-runs your command. If the build fails it keeps the current version.
-Turn it off in Settings → *Auto-update Upkeep*, or update on demand with `upkeep self-update`.
+Turn it off in Settings → *Keep Upkeep itself up to date*, or update on demand with `upkeep self-update`.
 
 ## Usage
 
 ```sh
-upkeep                 # interactive TUI
+upkeep                 # the app
 upkeep check           # what can be updated
-upkeep update          # pick, review the plan, confirm, run
-upkeep plan            # build the plan only: nothing changes
-upkeep health          # System Health report
-upkeep history         # past operations (--show ID, --rollback ID, --failed)
+upkeep update          # choose from a list, install
+upkeep plan            # what an update would do: nothing changes
+upkeep health          # problems with this Mac's software
+upkeep history         # what was installed (--show ID, --undo ID, --failed)
 upkeep list            # installed software and versions
 upkeep doctor          # verify Upkeep itself
 ```
@@ -143,18 +144,25 @@ upkeep doctor          # verify Upkeep itself
 | `-o, --only LIST` | only these packages, e.g. `-o gh,node` |
 | `--json` | machine-readable output for `check`, `list`, `plan`, `health`, `history` |
 | `--no-refresh` | skip the `brew update` index refresh for this run |
+| `--fresh` | ask every source again, even those checked a moment ago |
+| `--microsoft` | also ask Microsoft AutoUpdate |
+| `--plain` | `update`: one line per event instead of a live display |
+
+`upkeep update` takes `routine`, `all` (without what may break your projects), names, or numbers
+like `1,3-5`; a minus leaves something out: `all -3`.
 
 <details>
 <summary><b>Keyboard shortcuts</b></summary>
 
 | Where | Keys |
 | --- | --- |
-| Everywhere | `1`–`6` / `Tab` switch section · `r` rescan · `?` help · `q` quit |
-| Updates | `Space` select · `a` select all compatible · `n` clear · `/` search · `c` category · `o` sort · `x` exclude · `Enter` build plan |
-| Review | `Enter` install · `h` include high-risk steps · `Esc` back · while running: `s` skip/stop step, `x` abort |
-| Health | `f` filter by severity |
-| History | `Enter` details · `R` undo · `/` search · `f` failed only · `c` category |
-| Settings | `Space` toggle option, provider or exclusion |
+| Everywhere | `1`–`4` / `Tab` switch screen · `r` check again · `?` help · `esc` back · `q` quit |
+| Updates | `space` mark · `a` mark all but what may break projects, again for none · `enter` review · `/` search · `x` ignore, `u` bring back · `m` check Microsoft apps too |
+| Review | `i` install · `esc` back |
+| Installing | `s` skip this one · `esc` stop · `PgUp` `PgDn` output · afterwards `t` tries the failed ones again |
+| History | `enter` read · `u` undo · `/` search · `f` only failed |
+| Health | `enter` read |
+| Settings | `space` turn on or off, or stop ignoring an update |
 
 </details>
 
@@ -197,7 +205,7 @@ flowchart LR
 5. **Run.** Before each step Upkeep skips it if the target version is already installed.
    Output is streamed live, with a timeout per step. After each step it re-reads the
    installed version and saves a history record, including the rollback command when one exists.
-   - Stopping (`x`, `q` or Ctrl-C) lets the running steps finish. Packages in the same
+   - Stopping (`esc`, `q` or Ctrl-C) lets the running steps finish. Packages in the same
      `brew upgrade` finish together: they can be skipped only before it starts.
    - A step stopped with `s` gets SIGINT, which Homebrew handles safely, and is killed only
      if it is still there after 70 s.
@@ -210,12 +218,13 @@ flowchart LR
 ```text
 src/
 ├── main.rs            argument parsing, dispatch
-├── cli.rs             non-interactive commands, line-based `upkeep update`
+├── cli.rs             non-interactive commands, `upkeep update`
+├── ui.rs             words, columns and colours shared by the app and the command line
 ├── tui/               ratatui interface: state & input (mod.rs), rendering (view.rs)
 ├── engine.rs          parallel scan, merge, snapshot cache
 ├── planner.rs         dependency resolver, stages, risk analyzer
 ├── executor.rs        lanes, verification, skip/abort, rollback
-├── health.rs          diagnostics and score
+├── health.rs          diagnostics
 ├── history.rs         append-only JSONL history
 ├── config.rs          settings, paths, logging
 ├── shell.rs           Runner trait: real processes (timeouts, streaming, setsid) and test mock
@@ -240,9 +249,10 @@ pub trait Provider: Send + Sync {
 
 ## Safety
 
-- **No update without explicit confirmation.** There is no `--yes`. You confirm once, on the
-  plan that lists exactly what runs; high-risk steps stay out unless you opt in there
-  (`h` in the TUI, answer `all` in `upkeep update`).
+- **No update without explicit confirmation.** There is no `--yes`. In the app you press `i`
+  on a review that lists exactly what runs; `upkeep update` installs what you type, and asks again
+  about anything it had to add, that needs your password or that may break your projects.
+  Those last ones are never marked for you.
 - **`sudo` only with your password, after your confirmation.** Steps that need it run in
   the normal terminal where you type the password as usual (the TUI pauses and resumes).
   Everything else runs without a controlling terminal, so nothing can prompt behind your back.
@@ -253,9 +263,8 @@ pub trait Provider: Send + Sync {
 - **Official channels, verified.** Package managers, the App Store, Apple, Microsoft
   AutoUpdate, vendor HTTPS feeds and the Homebrew cask catalog (vendor URLs, sha256).
   An app is replaced only by a build signed by the same developer as the one you have.
-- **Honest status.** Each update is *supported*, *manual* or *not verifiable*. After a
-  run each step is *success* (verified), *unverified*, *failed*, *skipped* or
-  *already current*. Every command that changes the system is logged.
+- **Honest status.** "Up to date" is only said when every source answered. After a run each
+  update is *updated* (verified), *not confirmed*, *failed*, *skipped* or *already up to date*. Every command that changes the system is logged.
 
 ## Performance
 
@@ -267,7 +276,7 @@ Measured on Apple Silicon, scanning a real developer machine (126 installed item
 | Binary size | 1.3 MB (arm64, stripped, LTO) |
 | Runtime dependencies | none (links only `libSystem`) |
 | Peak memory of Upkeep | ~7 MB |
-| Full scan | ~4–5 s, bounded by `brew update` and `softwareupdate`; ~0.6 s when both ran recently (15 min and 1 h). Microsoft AutoUpdate adds ~11 s, once an hour |
+| Full scan | ~4–5 s, bounded by `brew update` and `softwareupdate`; ~0.6 s when both ran recently (15 min and 1 h). Microsoft AutoUpdate, when asked, adds ~11 s |
 
 ## Development
 
@@ -280,13 +289,13 @@ cargo build --release
 
 Data lives in `~/.config/upkeep/` (`config.json`, `history.jsonl`, `last-scan.json`,
 `slow-scan.json`, `upkeep.log`, and `run.lock`, `apps.lock` and `run.json` for the run in progress). Set `UPKEEP_HOME` to move it. `slow-scan.json` keeps the
-macOS and Microsoft AutoUpdate checks (4–11 s each) for an hour; `r` in the TUI, or installing
-one of their updates, checks them again.
+macOS check, and the last Microsoft AutoUpdate answer, for an hour. `r` in the app, or `--fresh`,
+checks macOS again; Microsoft only `m` or `--microsoft`.
 
 ## Limitations
 
 - Homebrew, the App Store, macOS and rustup can't install older versions, so they have
-  no rollback. The plan says so before anything runs.
+  no undo. The review says so before anything runs.
 - Electron apps updating through Squirrel keep their feed inside the app: they are marked
   *updates itself when opened*. Apps with no channel at all are *not verifiable*, never guessed.
 - macOS may ask you to allow your terminal under **Privacy & Security → App Management**
