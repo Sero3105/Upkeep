@@ -12,7 +12,7 @@ and runtimes, with a dependency-aware plan, risk analysis, history and rollback.
 ![macOS](https://img.shields.io/badge/macOS-13%2B-000?logo=apple&logoColor=white)
 ![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-native-2f81f7)
 ![Rust](https://img.shields.io/badge/Rust-2024-dea584?logo=rust&logoColor=white)
-![Binary](https://img.shields.io/badge/binary-1.3%20MB-8957e5)
+![Binary](https://img.shields.io/badge/binary-1.7%20MB-8957e5)
 ![License](https://img.shields.io/badge/license-MIT-3fb950)
 
 [Features](#features) · [Install](#install) · [Usage](#usage) · [How it works](#how-it-works) · [Safety](#safety)
@@ -276,7 +276,7 @@ Measured on Apple Silicon, scanning a real developer machine (126 installed item
 
 | Metric | Value |
 | --- | --- |
-| Binary size | 1.3 MB (arm64, stripped, LTO) |
+| Binary size | 1.7 MB (arm64, stripped, LTO) |
 | Runtime dependencies | none (links only `libSystem`) |
 | Peak memory of Upkeep | ~7 MB |
 | Full scan | ~4–5 s, bounded by `brew update` and `softwareupdate`; ~0.6 s when both ran recently (15 min and 1 h). Microsoft AutoUpdate, when asked, adds ~11 s |
